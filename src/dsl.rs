@@ -1,0 +1,106 @@
+use crate::project::Event;
+
+/// Parse a netlist-first schematic/board DSL into events.
+///
+///   part <ref> <value> [fp=Lib:Name]
+///   net <name>: <ref>.<pin>, <ref>.<pin>, ...
+///   board <w>x<h>            (mm)
+///   place <ref> <x> <y> [rot] (mm, degrees)
+pub fn parse(src: &str) -> Result<Vec<Event>, Vec<String>> {
+    let mut events = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for (idx, raw) in src.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let t: Vec<&str> = line.split_whitespace().collect();
+        match t[0] {
+            "part" => {
+                if t.len() < 3 {
+                    errors.push(format!("line {}: expected `part <ref> <value> [fp=Lib:Name]`", line_no));
+                    continue;
+                }
+                let mut footprint = None;
+                let mut symbol = None;
+                for extra in &t[3..] {
+                    if let Some(v) = extra.strip_prefix("fp=") {
+                        footprint = Some(v.to_string());
+                    } else if let Some(v) = extra.strip_prefix("sym=") {
+                        symbol = Some(v.to_string());
+                    }
+                }
+                events.push(Event::PartAdd {
+                    reference: t[1].to_string(),
+                    value: t[2].to_string(),
+                    footprint,
+                    symbol,
+                });
+            }
+            "net" => {
+                let rest = line[3..].trim();
+                match rest.find(':') {
+                    None => errors.push(format!("line {}: expected `net <name>: ref.pin, ...`", line_no)),
+                    Some(colon) => {
+                        let name = rest[..colon].trim().to_string();
+                        let mut pins = Vec::new();
+                        for item in rest[colon + 1..].split(',') {
+                            let item = item.trim();
+                            if item.is_empty() {
+                                continue;
+                            }
+                            match item.rsplit_once('.') {
+                                Some((r, p)) if !r.is_empty() && !p.is_empty() => pins.push(item.to_string()),
+                                _ => errors.push(format!(
+                                    "line {}: bad pin reference `{}` (expected ref.pin)",
+                                    line_no, item
+                                )),
+                            }
+                        }
+                        if pins.is_empty() {
+                            errors.push(format!("line {}: net {} has no pins", line_no, name));
+                        } else {
+                            events.push(Event::NetSet { name, pins });
+                        }
+                    }
+                }
+            }
+            "board" => {
+                let parsed = t.get(1).and_then(|s| s.split_once('x')).and_then(|(w, h)| {
+                    Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))
+                });
+                match parsed {
+                    Some((w, h)) if w > 0.0 && h > 0.0 => events.push(Event::Board { width: Some(w), height: Some(h) }),
+                    _ => errors.push(format!("line {}: expected `board <w>x<h>` (mm)", line_no)),
+                }
+            }
+            "place" => {
+                if t.len() < 4 {
+                    errors.push(format!("line {}: expected `place <ref> <x> <y> [rot]`", line_no));
+                    continue;
+                }
+                let x = t[2].parse::<f64>();
+                let y = t[3].parse::<f64>();
+                let rot = t.get(4).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                match (x, y) {
+                    (Ok(x), Ok(y)) => events.push(Event::Place {
+                        reference: t[1].to_string(),
+                        x,
+                        y,
+                        rot,
+                    }),
+                    _ => errors.push(format!("line {}: place coordinates must be numbers", line_no)),
+                }
+            }
+            other => errors.push(format!("line {}: unknown keyword `{}`", line_no, other)),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(events)
+    } else {
+        Err(errors)
+    }
+}

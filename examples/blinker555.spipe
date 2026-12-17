@@ -1,0 +1,16 @@
+# 555 astable LED blinker — netlist-first schematic
+part U1 NE555
+part R1 10k
+part R2 100k
+part R3 470
+part C1 10uF
+part C2 10nF
+part LED1 LED
+
+net VCC: U1.8, U1.4, R1.1
+net OUT: U1.3, R3.1
+net DISCH: U1.7, R1.2, R2.1
+net THR: U1.6, U1.2, R2.2, C1.1
+net CTRL: U1.5, C2.1
+net GND: U1.1, C1.2, C2.2, LED1.1
+net LED_A: R3.2, LED1.2
