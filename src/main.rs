@@ -5,6 +5,7 @@ mod mcp;
 mod model;
 mod project;
 mod render_svg;
+mod schroute;
 mod symlib;
 mod util;
 mod viewer;
@@ -175,7 +176,7 @@ fn cmd_board(args: &[String]) {
             Err(e) => println!("DRC failed: {}", e),
         }
     } else {
-        match project::route_board(&board, &out) {
+        match project::route_board(&board, &out, &st.pours) {
             Ok(rr) => {
                 println!(
                     "ROUTE: {} unrouted={} in {:.2}s",

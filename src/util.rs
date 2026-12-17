@@ -14,6 +14,44 @@ pub fn uuid4() -> String {
     )
 }
 
+/// FNV-1a 64-bit hash (hex) of text with UUID strings stripped, so files that
+/// were re-rendered with fresh random uuids hash identically (cache keys).
+pub fn content_hash(s: &str) -> String {
+    fn is_hex(b: u8) -> bool {
+        b.is_ascii_hexdigit()
+    }
+    fn uuid_at(b: &[u8], i: usize) -> bool {
+        // 8-4-4-4-12 hex digits
+        if i + 36 > b.len() {
+            return false;
+        }
+        for (k, &c) in b[i..i + 36].iter().enumerate() {
+            let dash = matches!(k, 8 | 13 | 18 | 23);
+            if dash {
+                if c != b'-' {
+                    return false;
+                }
+            } else if !is_hex(c) {
+                return false;
+            }
+        }
+        true
+    }
+    let b = s.as_bytes();
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0;
+    while i < b.len() {
+        if uuid_at(b, i) {
+            i += 36;
+            continue;
+        }
+        h ^= b[i] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    format!("{:016x}", h)
+}
+
 /// Format an f64 without trailing zeros (KiCad tolerates plain decimals).
 pub fn f(v: f64) -> String {
     let r = (v * 1e6).round() / 1e6;

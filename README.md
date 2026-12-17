@@ -60,6 +60,8 @@ part  U2   whatever sym=Timer:NE555D fp=Package_SO:SOIC-8_3.9x4.9mm_P1.27mm  # e
 net   VCC: U1.8, U1.4, R1.1    # REF.PIN list; a pin may be in only one net
 board 40x30                    # mm, optional (auto-sized otherwise)
 place R1 10 10 90              # mm, degrees, optional (others auto-placed in a row grid)
+pour  GND                      # copper pour (zone) on B.Cu (default); pour GND F.Cu | pour GND both
+page  input: J1, C1            # schematic page (child sheet); unlisted parts stay on the root sheet
 ```
 
 Symbols are loaded from real KiCad `.kicad_sym` libraries (embedded verbatim into
@@ -80,6 +82,10 @@ SOD-123 diode, HC49 crystal, SOIC-8 NE555) → the library symbol's own `Footpri
 | `net_remove` | `name` |
 | `board` | `width, height` |
 | `place` | `reference, x, y, rot` |
+| `pour` | `net, layer?` (zone on `B.Cu` default, `F.Cu`, or `both`) |
+| `pour_remove` | `net` |
+| `page_set` | `name, parts:[ref...]` (moves listed parts onto child sheet `name`) |
+| `page_remove` | `name` (parts return to root) |
 | `routed` | — (marks the board as routed; any other event clears it) |
 
 State = fold over events. `undo n` truncates the last n events. Everything else is rebuilt
@@ -99,8 +105,12 @@ from the state, so undo is always consistent.
 | `net_set` | `name, pins[]` | create/replace a net |
 | `net_remove` | `name` | remove a net |
 | `sch_check` | — | netlist validation + pin/net table |
-| `sch_render` | `erc?` | write schematic.svg/.png/.kicad_sch, run ERC |
+| `sch_render` | `erc?` | write schematic.svg/.png/.kicad_sch (one set per page), run ERC (cached) |
+| `page_set` | `name, parts[]` | assign parts to a named schematic page (child sheet) |
+| `page_remove` | `name` | delete a page (its parts return to the root sheet) |
 | `board_build` | `width?, height?` | build board.kicad_pcb; auto-placed parts recorded as `place` events |
+| `pcb_pour` | `net?=GND, layer?=B.Cu` | add/replace a copper pour (`B.Cu`, `F.Cu`, `both`) |
+| `pcb_pour_remove` | `net` | remove a copper pour |
 | `pcb_place` | `reference, x, y, rot?` | log a placement (call `pcb_route` after) |
 | `pcb_check` | — | DRC on current board |
 | `pcb_route` | — | rebuild board → DSN → Freerouting → SES → DRC; marks `routed` if clean |
@@ -121,12 +131,13 @@ Registered for Claude Code in `~/.claude.json` → `mcpServers.sculta-pcb`
 
 ```
 WS/events.jsonl            source of truth
-WS/out/schematic.svg|png   schematic drawing (own renderer)
-WS/out/schematic.kicad_sch KiCad 9 schematic (A4, wires+labels, PWR_FLAG on power nets)
-WS/out/schematic.erc.json  kicad-cli ERC report
+WS/out/schematic.svg|png   schematic drawing (own renderer, routed wires + junctions)
+WS/out/schematic.kicad_sch KiCad 9 schematic (A4, routed wires+labels, PWR_FLAG on power nets)
+WS/out/schematic_<page>.*  one .svg/.kicad_sch per named page (child sheets; root links them)
+WS/out/schematic.erc.json  kicad-cli ERC report (+ schematic.erc.cache.json)
 WS/out/board.kicad_pcb     board
 WS/out/board.dsn / .ses    Specctra route request / result
-WS/out/drc.json            kicad-cli DRC report
+WS/out/drc.json            kicad-cli DRC report (+ drc.cache.json)
 WS/out/board.svg|png       board drawing (both copper layers)
 WS/out/fab/                board-F_Cu.gtl ... board-B_Cu.gbl, .drl, pos.csv, bom.csv
 WS/out/board_fab.zip       fab/ zipped
@@ -140,8 +151,9 @@ WS/out/board_fab.zip       fab/ zipped
 | `src/model.rs` | Design/Part/Net, netlist checks |
 | `src/dsl.rs` | `.spipe` → events |
 | `src/project.rs` | Event/State, workspace I/O, ERC, board build (bridge), DRC, routing, fab, render |
-| `src/bridge.py` | pcbnew bridge (`build_board`, `export_dsn`, `import_ses`), embedded in the binary |
-| `src/kicad_sch.rs`, `src/render_svg.rs`, `src/layout.rs` | schematic writer, SVG renderer, grid placement |
+| `src/bridge.py` | pcbnew bridge (`build_board`, `add_pour`, `export_dsn`, `import_ses`), embedded in the binary |
+| `src/kicad_sch.rs`, `src/render_svg.rs`, `src/layout.rs` | schematic writer (multi-page/hierarchical), SVG renderer, grid placement |
+| `src/schroute.rs` | orthogonal schematic maze router (1.27 mm grid, A*, crossing rules, junctions) |
 | `src/mcp.rs` | MCP stdio server |
 | `src/viewer.rs` | read-only web viewer |
 | `src/main.rs` | CLI |
@@ -157,4 +169,18 @@ WS/out/board_fab.zip       fab/ zipped
 - `examples/regulator7805.spipe` (LM7805 + caps + diode + 2 pin headers, 6 parts / 3 nets):
   ERC 0/0, board 45.3×30.0 mm routed in ~5.5 s, DRC 0/0/0, fab exported; the TO-220
   footprint was picked automatically from the library symbol's Footprint property.
-- Schematic layout orders parts by connectivity (most-connected seed, greedy neighbors).
+- Schematic layout orders parts by connectivity (most-connected seed, greedy neighbors);
+  wires are auto-routed orthogonally on a 1.27 mm grid (symbols, pin stubs and foreign wire
+  vertices avoided; straight perpendicular crossings allowed; junctions inserted where 3+
+  same-net segments meet).
+- Copper pour (`pour GND`): zone created + filled by pcbnew after SES import, thermal reliefs,
+  DRC 0/0/0, PNG shows the fill; same flow via MCP `pcb_pour` → `pcb_route`.
+- Multi-page (`examples/regulator7805_pages.spipe`: pages `input`, `output` + `pour GND`):
+  KiCad 9 hierarchical sheets with child-sheet instances and global labels for nets crossing
+  pages; ERC 0/0, netlist merges GND/VIN/VOUT across sheets; full `board` flow 9 s end-to-end,
+  DRC 0/0/0, GND pour in B_Cu Gerber.
+- DRC/ERC incremental cache: results keyed by content hash (UUIDs stripped) in
+  `drc.cache.json` / `schematic.erc.cache.json`; repeated ERC drops 0.67 s → 0.21 s, DRC on an
+  unchanged board skips kicad-cli.
+- MCP 22 tools, including `page_set`/`page_remove`/`pcb_pour`/`pcb_pour_remove`; multi-page
+  MCP loop verified via piped JSON-RPC.

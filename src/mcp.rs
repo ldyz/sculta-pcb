@@ -107,8 +107,21 @@ impl Server {
             },
             {
                 "name": "sch_render",
-                "description": "Write out/schematic.svg and out/schematic.kicad_sch, then run KiCad ERC. Use the Read tool on out/schematic.png to view.",
+                "description": "Write out/schematic.svg and out/schematic.kicad_sch (one file per page for multi-page designs), then run KiCad ERC (cached by content hash). Use the Read tool on out/schematic.png (and out/schematic_<page>.png) to view.",
                 "inputSchema": {"type": "object", "properties": {"erc": {"type": "boolean", "description": "run kicad-cli ERC (default true)"}}}
+            },
+            {
+                "name": "page_set",
+                "description": "Assign parts to a named hierarchical schematic page (child sheet). Parts not on any page stay on the root sheet. Nets spanning pages or with power pins become global labels automatically.",
+                "inputSchema": {"type": "object", "properties": {
+                    "name": {"type": "string", "description": "page/sheet name, e.g. input, power, mcu"},
+                    "parts": {"type": "array", "items": {"type": "string", "description": "part reference, e.g. U1"}}
+                }, "required": ["name", "parts"]}
+            },
+            {
+                "name": "page_remove",
+                "description": "Remove a schematic page; its parts move back to the root sheet.",
+                "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
             },
             {
                 "name": "board_build",
@@ -116,6 +129,19 @@ impl Server {
                 "inputSchema": {"type": "object", "properties": {
                     "width": {"type": "number"}, "height": {"type": "number"}
                 }}
+            },
+            {
+                "name": "pcb_pour",
+                "description": "Add (or replace) a copper pour/zone for a net, e.g. GND on the bottom layer. The zone is created and filled after routing; it does not replace traces.",
+                "inputSchema": {"type": "object", "properties": {
+                    "net": {"type": "string", "description": "net name, default GND"},
+                    "layer": {"type": "string", "enum": ["B.Cu", "F.Cu", "both"], "description": "default B.Cu"}
+                }}
+            },
+            {
+                "name": "pcb_pour_remove",
+                "description": "Remove a copper pour.",
+                "inputSchema": {"type": "object", "properties": {"net": {"type": "string"}}, "required": ["net"]}
             },
             {
                 "name": "pcb_place",
@@ -224,7 +250,11 @@ impl Server {
                     reference,
                     value,
                     p.sym.lib_id,
-                    p.footprint.clone().or_else(|| crate::symlib::default_footprint(&p.sym.lib_id).map(|(l, n)| format!("{}:{}", l, n))).unwrap_or("(none)".into()),
+                    p.footprint
+                        .clone()
+                        .or_else(|| p.sym.footprint.clone())
+                        .or_else(|| crate::symlib::default_footprint(&p.sym.lib_id).map(|(l, n)| format!("{}:{}", l, n)))
+                        .unwrap_or("(none)".into()),
                     pins.join(" ")
                 ))
             }
@@ -264,20 +294,56 @@ impl Server {
                 }
                 Ok(s)
             }
+            "page_set" => {
+                let name = arg_str(a, "name").ok_or("missing name")?;
+                let parts: Vec<String> = a
+                    .get("parts")
+                    .and_then(|v| v.as_array())
+                    .ok_or("parts must be an array")?
+                    .iter()
+                    .map(|v| v.as_str().map(|s| s.to_string()).ok_or_else(|| "parts must be strings".to_string()))
+                    .collect::<Result<_, _>>()?;
+                let st = project::load_state(dir);
+                for r in &parts {
+                    if !st.parts.iter().any(|p| &p.reference == r) {
+                        return Err(format!("no such part {}", r));
+                    }
+                }
+                self.append(Event::PageSet { name: name.clone(), parts: parts.clone() })?;
+                Ok(format!("page {} = [{}] — call sch_render to write the pages", name, parts.join(", ")))
+            }
+            "page_remove" => {
+                let name = arg_str(a, "name").ok_or("missing name")?;
+                self.append(Event::PageRemove { name: name.clone() })?;
+                Ok(format!("removed page {} (its parts are back on the root sheet)", name))
+            }
             "sch_render" => {
                 let st = project::load_state(dir);
                 let summ = project::write_schematic(&st, &self.lib, &self.out()).map_err(|e| e.join("\n"))?;
                 let mut s = summ;
-                let png = self.out().join("schematic.png");
-                if std::process::Command::new("rsvg-convert")
-                    .args(["-w", "1600", self.out().join("schematic.svg").to_str().unwrap(), "-o", png.to_str().unwrap()])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-                {
-                    s.push_str(&format!("svg: {}\npng: {}\n", self.out().join("schematic.svg").display(), png.display()));
-                } else {
-                    s.push_str(&format!("svg: {}\n", self.out().join("schematic.svg").display()));
+                // rasterize every schematic*.svg page to PNG
+                let mut svgs: Vec<PathBuf> = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(self.out()) {
+                    for e in rd.flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if n.starts_with("schematic") && n.ends_with(".svg") {
+                            svgs.push(e.path());
+                        }
+                    }
+                }
+                svgs.sort();
+                for svg in svgs {
+                    let png = svg.with_extension("png");
+                    s.push_str(&format!("svg: {}", svg.display()));
+                    let ok = std::process::Command::new("rsvg-convert")
+                        .args(["-w", "1600", svg.to_str().unwrap(), "-o", png.to_str().unwrap()])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    if ok {
+                        s.push_str(&format!("  png: {}", png.display()));
+                    }
+                    s.push('\n');
                 }
                 if a.get("erc").and_then(|v| v.as_bool()).unwrap_or(true) {
                     let erc = project::run_erc(&self.out().join("schematic.kicad_sch"))?;
@@ -318,6 +384,24 @@ impl Server {
                 }
                 Ok(s)
             }
+            "pcb_pour" => {
+                let net = arg_str(a, "net").unwrap_or_else(|| "GND".to_string());
+                let layer = arg_str(a, "layer").unwrap_or_else(|| "B.Cu".to_string());
+                if !matches!(layer.as_str(), "B.Cu" | "F.Cu" | "both") {
+                    return Err("layer must be B.Cu, F.Cu or both".to_string());
+                }
+                let st = project::load_state(dir);
+                if !st.nets.iter().any(|(n, _)| n == &net) {
+                    return Err(format!("no such net {} (nets: {})", net, st.nets.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")));
+                }
+                self.append(Event::Pour { net: net.clone(), layer: Some(layer.clone()) })?;
+                Ok(format!("pour {} on {} recorded — call pcb_route to rebuild, fill and route", net, layer))
+            }
+            "pcb_pour_remove" => {
+                let net = arg_str(a, "net").ok_or("missing net")?;
+                self.append(Event::PourRemove { net: net.clone() })?;
+                Ok(format!("removed pour on {}", net))
+            }
             "pcb_place" => {
                 let reference = arg_str(a, "reference").ok_or("missing reference")?;
                 let x = arg_f64(a, "x").ok_or("missing x")?;
@@ -344,7 +428,7 @@ impl Server {
                 let out = self.out();
                 let rep = project::build_board(&st, &self.lib, &out)?;
                 let board = out.join("board.kicad_pcb");
-                let rr = project::route_board(&board, &out)?;
+                let rr = project::route_board(&board, &out, &st.pours)?;
                 if rr.routed {
                     self.append(Event::Routed)?;
                 }
@@ -418,6 +502,12 @@ impl Server {
                 for (n, pins) in &st.nets {
                     s.push_str(&format!("  net {}: {}\n", n, pins.join(", ")));
                 }
+                for (n, l) in &st.pours {
+                    s.push_str(&format!("  pour {} on {}\n", n, l));
+                }
+                for (name, refs) in &st.pages {
+                    s.push_str(&format!("  page {}: {}\n", name, refs.join(", ")));
+                }
                 let out = self.out();
                 for f in ["schematic.svg", "schematic.png", "schematic.kicad_sch", "board.kicad_pcb", "board.svg", "board.png", "board_fab.zip"] {
                     if out.join(f).exists() {
@@ -453,7 +543,7 @@ impl Server {
                 "protocolVersion": msg.get("params").and_then(|p| p.get("protocolVersion")).and_then(|v| v.as_str()).unwrap_or("2025-06-18"),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "sculta-pcb", "version": "0.1.0" },
-                "instructions": "AI-native schematic+PCB tool. Workflow: design_reset -> part_add/net_set -> sch_check -> sch_render (view schematic.png) -> board_build -> pcb_place (optional) -> pcb_route -> pcb_render (view board.png) -> export_fab. The event log in events.jsonl is the source of truth; `undo` reverts steps."
+                "instructions": "AI-native schematic+PCB tool. Workflow: design_reset -> part_add/net_set -> (page_set optional) -> sch_check -> sch_render (view schematic.png) -> board_build -> pcb_place (optional) -> pcb_pour (optional) -> pcb_route -> pcb_render (view board.png) -> export_fab. The event log in events.jsonl is the source of truth; `undo` reverts steps."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": Server::tools() })),

@@ -118,6 +118,43 @@ def cmd_build_board(args):
     json.dump({"ok": True, "parts": placed_mm, "width": w_spec, "height": h_spec}, sys.stdout)
 
 
+def cmd_add_pour(args):
+    board = pcbnew.LoadBoard(args.board)
+    ni = board.FindNet(args.net)
+    if ni is None:
+        raise SystemExit("net not found: %s" % args.net)
+    layers = ["B.Cu", "F.Cu"] if args.layer in ("both", "B.Cu+F.Cu") else [args.layer]
+    bb = board.GetBoardEdgesBoundingBox()
+    inset = pcbnew.FromMM(float(args.inset))
+    x0, y0 = bb.GetLeft() + inset, bb.GetTop() + inset
+    x1, y1 = bb.GetRight() - inset, bb.GetBottom() - inset
+    added = []
+    for lname in layers:
+        lid = board.GetLayerID(lname)
+        zone = pcbnew.ZONE(board)
+        zone.SetLayer(lid)
+        zone.SetNet(ni)
+        try:
+            zone.SetPadConnection(pcbnew.ZONE_CONNECTION_THERMAL)
+        except Exception:
+            pass
+        try:
+            zone.SetLocalClearance(pcbnew.FromMM(float(args.clearance)))
+            zone.SetMinThickness(pcbnew.FromMM(0.25))
+        except Exception:
+            pass
+        outline = zone.Outline()
+        outline.NewOutline()
+        for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+            outline.Append(int(x), int(y))
+        board.Add(zone)
+        added.append(lname)
+    filler = pcbnew.ZONE_FILLER(board)
+    filler.Fill(board.Zones())
+    pcbnew.SaveBoard(args.board, board)
+    json.dump({"ok": True, "net": args.net, "layers": added}, sys.stdout)
+
+
 def cmd_export_dsn(args):
     board = pcbnew.LoadBoard(args.board)
     ok = pcbnew.ExportSpecctraDSN(board, args.dsn)
@@ -138,6 +175,13 @@ def main():
     b = sub.add_parser("build_board")
     b.add_argument("--spec", required=True)
     b.set_defaults(fn=cmd_build_board)
+    p = sub.add_parser("add_pour")
+    p.add_argument("--board", required=True)
+    p.add_argument("--net", required=True)
+    p.add_argument("--layer", default="B.Cu")
+    p.add_argument("--inset", default="0.5")
+    p.add_argument("--clearance", default="0.5")
+    p.set_defaults(fn=cmd_add_pour)
     e = sub.add_parser("export_dsn")
     e.add_argument("--board", required=True)
     e.add_argument("--dsn", required=True)

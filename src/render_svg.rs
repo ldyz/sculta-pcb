@@ -1,5 +1,6 @@
 use crate::layout;
 use crate::model::Design;
+use crate::schroute::Routes;
 use crate::symlib::Shape;
 use crate::util::f;
 
@@ -32,7 +33,7 @@ fn clean_pin_name(name: &str) -> String {
 }
 
 /// Render the schematic to an SVG string (mm user units, zero deps).
-pub fn render(d: &Design, pos: &[(f64, f64)]) -> String {
+pub fn render(d: &Design, pos: &[(f64, f64)], routes: &Routes) -> String {
     let mut bb = BBox::new();
     for (part, &(px, py)) in d.parts.iter().zip(pos) {
         for pin in &part.sym.pins {
@@ -60,6 +61,10 @@ pub fn render(d: &Design, pos: &[(f64, f64)]) -> String {
             }
         }
     }
+    for (a, b) in &routes.wires {
+        bb.grow(a.0, a.1);
+        bb.grow(b.0, b.1);
+    }
     bb.minx -= 5.0;
     bb.miny -= 5.0;
     bb.maxx += 5.0;
@@ -76,6 +81,20 @@ pub fn render(d: &Design, pos: &[(f64, f64)]) -> String {
         "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#fdfdf8\"/>\n",
         f(bb.minx), f(bb.miny), f(w), f(h)
     ));
+
+    // routed wires (drawn under the symbols)
+    for (a, b) in &routes.wires {
+        s.push_str(&format!(
+            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#007a00\" stroke-width=\"0.22\"/>\n",
+            f(a.0), f(a.1), f(b.0), f(b.1)
+        ));
+    }
+    for (x, y) in &routes.junctions {
+        s.push_str(&format!(
+            "<circle cx=\"{}\" cy=\"{}\" r=\"0.55\" fill=\"#007a00\" stroke=\"none\"/>\n",
+            f(*x), f(*y)
+        ));
+    }
 
     for (part, &(px, py)) in d.parts.iter().zip(pos) {
         for sh in &part.sym.shapes {

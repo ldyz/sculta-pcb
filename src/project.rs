@@ -11,11 +11,13 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::kicad_sch;
+use crate::kicad_sch::{self, PageSpec, SheetRef};
 use crate::layout;
 use crate::model::{Design, Net, Part};
 use crate::render_svg;
+use crate::schroute;
 use crate::symlib::{self, SymLib};
+use crate::util::uuid4;
 
 // ---------------------------------------------------------------- events
 
@@ -52,6 +54,23 @@ pub enum Event {
         #[serde(default)]
         rot: f64,
     },
+    /// Copper pour (zone) for a net; layer defaults to "B.Cu" ("F.Cu", "both" allowed).
+    Pour {
+        net: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+    },
+    PourRemove {
+        net: String,
+    },
+    /// Assign parts to a named schematic page (hierarchical sheet).
+    PageSet {
+        name: String,
+        parts: Vec<String>,
+    },
+    PageRemove {
+        name: String,
+    },
     /// Marker: board file currently contains routed tracks.
     Routed,
 }
@@ -70,6 +89,10 @@ pub struct State {
     pub nets: Vec<(String, Vec<String>)>,
     pub board_size: Option<(f64, f64)>,
     pub places: Vec<(String, f64, f64, f64)>,
+    /// (net, layer) copper pours; layer is "B.Cu", "F.Cu" or "both".
+    pub pours: Vec<(String, String)>,
+    /// (page name, part refs) for named schematic pages; unlisted parts are on root.
+    pub pages: Vec<(String, Vec<String>)>,
     pub routed: bool,
 }
 
@@ -80,6 +103,12 @@ impl State {
         }
         match ev {
             Event::PartAdd { reference, value, footprint, symbol } => {
+                let existed = self.parts.iter().any(|p| &p.reference == reference);
+                if !existed {
+                    for (_, refs) in self.pages.iter_mut() {
+                        refs.retain(|r| r != reference);
+                    }
+                }
                 if let Some(p) = self.parts.iter_mut().find(|p| &p.reference == reference) {
                     p.value = value.clone();
                     p.footprint = footprint.clone();
@@ -100,6 +129,10 @@ impl State {
                     pins.retain(|s| s.rsplit_once('.').map(|(r, _)| r) != Some(reference.as_str()));
                 }
                 self.nets.retain(|(_, pins)| !pins.is_empty());
+                for (_, refs) in self.pages.iter_mut() {
+                    refs.retain(|r| r != reference);
+                }
+                self.pages.retain(|(_, refs)| !refs.is_empty());
             }
             Event::NetSet { name, pins } => {
                 if let Some(n) = self.nets.iter_mut().find(|(n, _)| n == name) {
@@ -125,6 +158,30 @@ impl State {
                 } else {
                     self.places.push((reference.clone(), *x, *y, *rot));
                 }
+            }
+            Event::Pour { net, layer } => {
+                let l = layer.clone().unwrap_or_else(|| "B.Cu".to_string());
+                if let Some(p) = self.pours.iter_mut().find(|(n, _)| n == net) {
+                    p.1 = l;
+                } else {
+                    self.pours.push((net.clone(), l));
+                }
+            }
+            Event::PourRemove { net } => {
+                self.pours.retain(|(n, _)| n != net);
+            }
+            Event::PageSet { name, parts } => {
+                for (_, refs) in self.pages.iter_mut() {
+                    refs.retain(|r| !parts.contains(r));
+                }
+                if let Some(p) = self.pages.iter_mut().find(|(n, _)| n == name) {
+                    p.1 = parts.clone();
+                } else if !parts.is_empty() {
+                    self.pages.push((name.clone(), parts.clone()));
+                }
+            }
+            Event::PageRemove { name } => {
+                self.pages.retain(|(n, _)| n != name);
             }
             Event::Routed => {
                 self.routed = true;
@@ -226,18 +283,161 @@ pub fn outdir_of(dir: &Path) -> PathBuf {
 
 // ---------------------------------------------------------------- schematic
 
-/// Validate + write out/schematic.svg and out/schematic.kicad_sch. Returns compact summary.
+/// Validate + write schematic files (SVG renders + KiCad schematics, one file
+/// per page; multi-page designs get a root sheet with child sheets).
+/// Returns a compact summary.
 pub fn write_schematic(st: &State, lib: &SymLib, outdir: &Path) -> Result<String, Vec<String>> {
+    use std::collections::{HashMap, HashSet};
+
     let design = st.design(lib)?;
     let rep = design.check();
     if !rep.errors.is_empty() {
         return Err(rep.errors);
     }
     fs::create_dir_all(outdir).map_err(|e| vec![e.to_string()])?;
-    let pos = layout::place(&design);
-    fs::write(outdir.join("schematic.svg"), render_svg::render(&design, &pos)).map_err(|e| vec![e.to_string()])?;
-    fs::write(outdir.join("schematic.kicad_sch"), kicad_sch::write(&design, &pos, lib)).map_err(|e| vec![e.to_string()])?;
-    Ok(design_summary(&design, &rep.warnings))
+
+    // ---- page assignment
+    let mut part_page: HashMap<String, usize> = HashMap::new(); // page index among named pages
+    let mut named: Vec<(String, Vec<String>)> = Vec::new();
+    for (name, refs) in &st.pages {
+        let mut v: Vec<String> = Vec::new();
+        for r in refs {
+            if design.parts.iter().any(|p| &p.reference == r) && !part_page.contains_key(r) && !v.contains(r) {
+                v.push(r.clone());
+            }
+        }
+        if v.is_empty() {
+            continue;
+        }
+        for r in &v {
+            part_page.insert(r.clone(), named.len());
+        }
+        named.push((name.clone(), v));
+    }
+    let multi = !named.is_empty();
+    let root_refs: Vec<String> = design.parts.iter().filter(|p| !part_page.contains_key(&p.reference)).map(|p| p.reference.clone()).collect();
+
+    // page list: (name, file_stem, refs, page_no). index 0 = root.
+    let mut pages: Vec<(String, String, Vec<String>, usize)> = Vec::new();
+    pages.push(("root".to_string(), "schematic".to_string(), root_refs, 1));
+    let mut used_stems: HashSet<String> = HashSet::new();
+    used_stems.insert("schematic".to_string());
+    for (i, (name, refs)) in named.iter().enumerate() {
+        let mut stem: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+        if stem.is_empty() {
+            stem = format!("p{}", i + 2);
+        }
+        let mut cand = format!("schematic_{}", stem);
+        let mut k = 2;
+        while used_stems.contains(&cand) {
+            cand = format!("schematic_{}_{}", stem, k);
+            k += 1;
+        }
+        used_stems.insert(cand.clone());
+        pages.push((name.clone(), cand, refs.clone(), i + 2));
+    }
+
+    // net page spans + power_in info (over the full design)
+    let page_index_of = |r: &str| -> usize { part_page.get(r).map(|i| i + 1).unwrap_or(0) };
+    let net_pages: Vec<HashSet<usize>> = design
+        .nets
+        .iter()
+        .map(|n| n.pins.iter().map(|(r, _)| page_index_of(r)).collect())
+        .collect();
+    let net_power_in: Vec<bool> = design
+        .nets
+        .iter()
+        .map(|n| {
+            n.pins.iter().any(|(r, p)| {
+                design
+                    .part(r)
+                    .and_then(|part| part.sym.pins.iter().find(|x| &x.num == p))
+                    .map(|pin| pin.ptype == "power_in")
+                    .unwrap_or(false)
+            })
+        })
+        .collect();
+    // PWR_FLAGs go on the root page for every net with a power_in pin
+    let root_flags: Vec<(String, bool)> = design
+        .nets
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| net_power_in[*i])
+        .map(|(_, n)| (n.name.clone(), multi))
+        .collect();
+
+    // uuids for pages (root + children); child uuid doubles as the file's top-level uuid
+    let uuids: Vec<String> = (0..pages.len()).map(|_| uuid4()).collect();
+    let root_uuid = uuids[0].clone();
+    let sheets: Vec<SheetRef> = if pages.len() > 1 {
+        (1..pages.len())
+            .map(|i| SheetRef {
+                uuid: uuids[i].clone(),
+                name: pages[i].0.clone(),
+                file: format!("{}.kicad_sch", pages[i].1),
+                page_no: pages[i].3,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // remove stale schematic outputs from earlier runs (page set may have changed)
+    if let Ok(rd) = fs::read_dir(outdir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("schematic") && (name.ends_with(".svg") || name.ends_with(".kicad_sch")) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+
+    // ---- per page: build sub-design, layout, route, write svg + kicad_sch
+    for (pi, (pname, stem, refs, _pno)) in pages.iter().enumerate() {
+        let pset: HashSet<&str> = refs.iter().map(|s| s.as_str()).collect();
+        let parts: Vec<Part> = design
+            .parts
+            .iter()
+            .filter(|p| pset.contains(p.reference.as_str()))
+            .map(|p| Part { reference: p.reference.clone(), value: p.value.clone(), sym: p.sym.clone(), footprint: p.footprint.clone() })
+            .collect();
+        let mut nets: Vec<Net> = Vec::new();
+        let mut global: Vec<bool> = Vec::new();
+        for (ni, n) in design.nets.iter().enumerate() {
+            let pins: Vec<(String, String)> = n.pins.iter().filter(|(r, _)| pset.contains(r.as_str())).cloned().collect();
+            if pins.is_empty() {
+                continue;
+            }
+            nets.push(Net { name: n.name.clone(), pins });
+            global.push(multi && (net_pages[ni].len() >= 2 || net_power_in[ni]));
+        }
+        let pdes = Design { parts, nets };
+        let pos = layout::place(&pdes);
+        let routes = schroute::route(&pdes, &pos);
+        fs::write(outdir.join(format!("{}.svg", stem)), render_svg::render(&pdes, &pos, &routes)).map_err(|e| vec![e.to_string()])?;
+        let inst_path = if pi == 0 { format!("/{}", root_uuid) } else { format!("/{}/{}", root_uuid, uuids[pi]) };
+        let flags: &[(String, bool)] = if pi == 0 { &root_flags } else { &[] };
+        let spec = PageSpec {
+            uuid: &uuids[pi],
+            design: &pdes,
+            pos: &pos,
+            routes: &routes,
+            global: &global,
+            inst_path: &inst_path,
+            flags,
+            sheets: if pi == 0 { &sheets } else { &[] },
+            is_root: pi == 0,
+        };
+        fs::write(outdir.join(format!("{}.kicad_sch", stem)), kicad_sch::write_page(&spec, lib)).map_err(|e| vec![e.to_string()])?;
+        let _ = pname;
+    }
+
+    let mut summ = design_summary(&design, &rep.warnings);
+    if multi {
+        let names: Vec<String> = pages.iter().map(|p| format!("{}({})", p.0, p.2.len())).collect();
+        summ.push_str(&format!("pages: {}\n", names.join(" ")));
+    }
+    Ok(summ)
 }
 
 pub fn design_summary(design: &Design, warnings: &[String]) -> String {
@@ -269,7 +469,7 @@ pub fn design_summary(design: &Design, warnings: &[String]) -> String {
     s
 }
 
-#[derive(Serialize, Debug, Default, Clone)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct ErcReport {
     pub errors: usize,
     pub warnings: usize,
@@ -282,8 +482,46 @@ impl ErcReport {
     }
 }
 
-/// `kicad-cli sch erc --format json` on a .kicad_sch.
+/// Hash of all schematic*.kicad_sch files in the output dir (uuids stripped).
+/// ERC on the root file checks the whole hierarchy, so every page is hashed.
+fn schematic_hash(dir: &Path) -> String {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with("schematic") && n.ends_with(".kicad_sch") {
+                names.push(n);
+            }
+        }
+    }
+    names.sort();
+    let mut all = String::new();
+    for n in names {
+        all.push_str(&fs::read_to_string(dir.join(&n)).unwrap_or_default());
+        all.push('\0');
+    }
+    crate::util::content_hash(&all)
+}
+
+#[derive(Serialize, Deserialize)]
+struct ErcCache {
+    hash: String,
+    report: ErcReport,
+}
+
+/// `kicad-cli sch erc --format json` on a .kicad_sch, cached by content hash
+/// (repeated ERC on unchanged schematics skips the kicad-cli subprocess).
 pub fn run_erc(sch: &Path) -> Result<ErcReport, String> {
+    let dir = sch.parent().unwrap_or(Path::new("."));
+    let hash = schematic_hash(dir);
+    let cache = dir.join("schematic.erc.cache.json");
+    if let Ok(txt) = fs::read_to_string(&cache) {
+        if let Ok(c) = serde_json::from_str::<ErcCache>(&txt) {
+            if c.hash == hash {
+                return Ok(c.report);
+            }
+        }
+    }
     let out = sch.with_extension("erc.json");
     let o = Command::new("kicad-cli")
         .args([
@@ -322,6 +560,7 @@ pub fn run_erc(sch: &Path) -> Result<ErcReport, String> {
             }
         }
     }
+    let _ = fs::write(&cache, serde_json::to_string(&ErcCache { hash, report: rep.clone() }).unwrap_or_default());
     Ok(rep)
 }
 
@@ -454,7 +693,7 @@ pub fn build_board(st: &State, lib: &SymLib, outdir: &Path) -> Result<BoardRepor
 
 // ---------------------------------------------------------------- drc
 
-#[derive(Serialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct DrcReport {
     pub errors: usize,
     pub warnings: usize,
@@ -469,7 +708,24 @@ impl DrcReport {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct DrcCache {
+    hash: String,
+    report: DrcReport,
+}
+
+/// DRC cached by board content hash (uuids stripped): an unchanged board
+/// reuses the previous report without spawning kicad-cli.
 pub fn run_drc(board: &Path, workdir: &Path) -> Result<DrcReport, String> {
+    let hash = crate::util::content_hash(&fs::read_to_string(board).unwrap_or_default());
+    let cache = workdir.join("drc.cache.json");
+    if let Ok(txt) = fs::read_to_string(&cache) {
+        if let Ok(c) = serde_json::from_str::<DrcCache>(&txt) {
+            if c.hash == hash {
+                return Ok(c.report);
+            }
+        }
+    }
     let out = workdir.join("drc.json");
     let o = Command::new("kicad-cli")
         .args([
@@ -506,6 +762,7 @@ pub fn run_drc(board: &Path, workdir: &Path) -> Result<DrcReport, String> {
         }
     }
     rep.unconnected = v.get("unconnected_items").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+    let _ = fs::write(&cache, serde_json::to_string(&DrcCache { hash, report: rep.clone() }).unwrap_or_default());
     Ok(rep)
 }
 
@@ -549,7 +806,25 @@ fn find_freerouting() -> Result<String, String> {
     Err("freerouting not found (set SCULTA_PCB_FREEROUTING)".to_string())
 }
 
-pub fn route_board(board: &Path, outdir: &Path) -> Result<RouteReport, String> {
+/// Add and fill copper pours on an existing board (one bridge call per pour).
+pub fn apply_pours(board: &Path, pours: &[(String, String)]) -> Result<Vec<String>, String> {
+    let mut done = Vec::new();
+    for (net, layer) in pours {
+        bridge(&[
+            "add_pour",
+            "--board",
+            board.to_str().unwrap(),
+            "--net",
+            net,
+            "--layer",
+            layer,
+        ])?;
+        done.push(format!("{}@{}", net, layer));
+    }
+    Ok(done)
+}
+
+pub fn route_board(board: &Path, outdir: &Path, pours: &[(String, String)]) -> Result<RouteReport, String> {
     let dsn = outdir.join("board.dsn");
     let ses = outdir.join("board.ses");
     let _ = fs::remove_file(&ses);
@@ -577,6 +852,9 @@ pub fn route_board(board: &Path, outdir: &Path) -> Result<RouteReport, String> {
         return Err(format!("freerouting produced no .ses (status {:?})\n{}", o.status, tail));
     }
     bridge(&["import_ses", "--board", board.to_str().unwrap(), "--ses", ses.to_str().unwrap()])?;
+    if !pours.is_empty() {
+        apply_pours(board, pours)?;
+    }
     let drc = run_drc(board, outdir)?;
     let routed = drc.clean();
     Ok(RouteReport {

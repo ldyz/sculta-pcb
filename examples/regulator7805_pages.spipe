@@ -1,0 +1,15 @@
+# 5V linear regulator: J1 (7-12V in) -> LM7805 -> J2 (5V out)
+part U1 7805 sym=Regulator_Linear:LM7805_TO220
+part C1 0.33uF
+part C2 0.1uF
+part D1 1N4007
+part J1 IN  sym=Connector_Generic:Conn_01x02 fp=Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical
+part J2 OUT sym=Connector_Generic:Conn_01x02 fp=Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical
+
+net VIN:  J1.1, U1.1, C1.1, D1.1
+net VOUT: U1.3, C2.1, J2.1, D1.2
+net GND:  J1.2, U1.2, C1.2, C2.2, J2.2
+
+page input: J1, C1
+page output: J2, C2
+pour GND

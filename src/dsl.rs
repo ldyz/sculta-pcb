@@ -6,6 +6,8 @@ use crate::project::Event;
 ///   net <name>: <ref>.<pin>, <ref>.<pin>, ...
 ///   board <w>x<h>            (mm)
 ///   place <ref> <x> <y> [rot] (mm, degrees)
+///   pour  <net> [B.Cu|F.Cu|both]
+///   page  <name>: ref, ref, ...
 pub fn parse(src: &str) -> Result<Vec<Event>, Vec<String>> {
     let mut events = Vec::new();
     let mut errors: Vec<String> = Vec::new();
@@ -92,6 +94,38 @@ pub fn parse(src: &str) -> Result<Vec<Event>, Vec<String>> {
                         rot,
                     }),
                     _ => errors.push(format!("line {}: place coordinates must be numbers", line_no)),
+                }
+            }
+            "page" => {
+                let rest = line[4..].trim();
+                match rest.find(':') {
+                    None => errors.push(format!("line {}: expected `page <name>: ref, ref, ...`", line_no)),
+                    Some(colon) => {
+                        let name = rest[..colon].trim().to_string();
+                        let parts: Vec<String> = rest[colon + 1..]
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if name.is_empty() || parts.is_empty() {
+                            errors.push(format!("line {}: page needs a name and at least one part", line_no));
+                        } else {
+                            events.push(Event::PageSet { name, parts });
+                        }
+                    }
+                }
+            }
+            "pour" => {
+                if t.len() < 2 {
+                    errors.push(format!("line {}: expected `pour <net> [layer]`", line_no));
+                    continue;
+                }
+                let layer = t.get(2).map(|s| s.to_string());
+                match &layer {
+                    Some(l) if !matches!(l.as_str(), "B.Cu" | "F.Cu" | "both") => {
+                        errors.push(format!("line {}: pour layer must be B.Cu, F.Cu or both", line_no))
+                    }
+                    _ => events.push(Event::Pour { net: t[1].to_string(), layer }),
                 }
             }
             other => errors.push(format!("line {}: unknown keyword `{}`", line_no, other)),
