@@ -1,16 +1,14 @@
-// Event-sourced design state + the full schematic/PCB pipeline built on
-// kicad-cli / pcbnew (bridge.py) / Freerouting.
+// Event-sourced design state + the full native Rust schematic/PCB pipeline
+// (ERC, DRC, copper pour, autoroute, render, fab and 3D export).
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::kicad_pcb;
 use crate::kicad_sch::{self, PageSpec, SheetRef};
 use crate::layout;
 use crate::model::{Design, Net, Part};
@@ -71,6 +69,90 @@ pub enum Event {
     PageRemove {
         name: String,
     },
+    /// ---- native board patch ops (applied on top of the built board) ----
+    TrackAdd {
+        net: String,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+    },
+    TrackRemove {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        net: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tol: Option<f64>,
+    },
+    ViaAdd {
+        net: String,
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drill: Option<f64>,
+    },
+    ViaRemove {
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tol: Option<f64>,
+    },
+    PadEdit {
+        reference: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pad: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_size: Option<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_drill: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drill: Option<f64>,
+    },
+    KeepoutAdd {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        layers: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_pour: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_tracks: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_vias: Option<bool>,
+    },
+    KeepoutRemove {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tol: Option<f64>,
+    },
+    /// Attach / replace / remove a 3D model on a footprint.
+    ModelSet {
+        reference: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotate: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<[f64; 3]>,
+    },
     /// Marker: board file currently contains routed tracks.
     Routed,
 }
@@ -93,6 +175,9 @@ pub struct State {
     pub pours: Vec<(String, String)>,
     /// (page name, part refs) for named schematic pages; unlisted parts are on root.
     pub pages: Vec<(String, Vec<String>)>,
+    /// Ordered board patch operations (tracks, vias, pad edits, keepouts)
+    /// replayed on top of the natively built board.
+    pub board_ops: Vec<Event>,
     pub routed: bool,
 }
 
@@ -182,6 +267,16 @@ impl State {
             }
             Event::PageRemove { name } => {
                 self.pages.retain(|(n, _)| n != name);
+            }
+            Event::TrackAdd { .. }
+            | Event::TrackRemove { .. }
+            | Event::ViaAdd { .. }
+            | Event::ViaRemove { .. }
+            | Event::PadEdit { .. }
+            | Event::KeepoutAdd { .. }
+            | Event::KeepoutRemove { .. }
+            | Event::ModelSet { .. } => {
+                self.board_ops.push(ev.clone());
             }
             Event::Routed => {
                 self.routed = true;
@@ -289,6 +384,9 @@ pub fn outdir_of(dir: &Path) -> PathBuf {
 pub fn write_schematic(st: &State, lib: &SymLib, outdir: &Path) -> Result<String, Vec<String>> {
     use std::collections::{HashMap, HashSet};
 
+    if st.pages.is_empty() {
+        return crate::readable::generate(st, lib, outdir);
+    }
     let design = st.design(lib)?;
     let rep = design.check();
     if !rep.errors.is_empty() {
@@ -509,10 +607,10 @@ struct ErcCache {
     report: ErcReport,
 }
 
-/// `kicad-cli sch erc --format json` on a .kicad_sch, cached by content hash
-/// (repeated ERC on unchanged schematics skips the kicad-cli subprocess).
-pub fn run_erc(sch: &Path) -> Result<ErcReport, String> {
-    let dir = sch.parent().unwrap_or(Path::new("."));
+/// Native ERC over the design state: netlist validity (duplicate refs,
+/// unknown parts/pins, pins in two nets, single-pin nets, unconnected pins)
+/// plus power-input drive checks. Cached by schematic content hash.
+pub fn run_erc(st: &State, lib: &SymLib, dir: &Path) -> Result<ErcReport, String> {
     let hash = schematic_hash(dir);
     let cache = dir.join("schematic.erc.cache.json");
     if let Ok(txt) = fs::read_to_string(&cache) {
@@ -522,76 +620,78 @@ pub fn run_erc(sch: &Path) -> Result<ErcReport, String> {
             }
         }
     }
-    let out = sch.with_extension("erc.json");
-    let o = Command::new("kicad-cli")
-        .args([
-            "sch",
-            "erc",
-            "--format",
-            "json",
-            "-o",
-            out.to_str().unwrap(),
-            sch.to_str().unwrap(),
-        ])
-        .output()
-        .map_err(|e| format!("kicad-cli: {}", e))?;
-    if !o.status.success() {
-        return Err(format!("kicad-cli sch erc failed: {}", String::from_utf8_lossy(&o.stderr)));
-    }
-    let txt = fs::read_to_string(&out).map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
     let mut rep = ErcReport::default();
-    if let Some(sheets) = v.get("sheets").and_then(|s| s.as_array()) {
-        for sheet in sheets {
-            if let Some(vs) = sheet.get("violations").and_then(|x| x.as_array()) {
-                for vio in vs {
-                    let sev = vio.get("severity").and_then(|x| x.as_str()).unwrap_or("");
-                    let ty = vio.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                    let desc = vio.get("description").and_then(|x| x.as_str()).unwrap_or("");
-                    if sev == "error" {
-                        rep.errors += 1;
-                    } else {
-                        rep.warnings += 1;
+    let push = |rep: &mut ErcReport, err: bool, msg: String| {
+        if err {
+            rep.errors += 1;
+        } else {
+            rep.warnings += 1;
+        }
+        if rep.details.len() < 24 {
+            rep.details.push(msg);
+        }
+    };
+    match st.design(lib) {
+        Err(errs) => {
+            for e in errs {
+                push(&mut rep, true, format!("design: {}", e));
+            }
+        }
+        Ok(d) => {
+            let chk = d.check();
+            for e in chk.errors {
+                push(&mut rep, true, e);
+            }
+            for w in chk.warnings {
+                push(&mut rep, false, w);
+            }
+            // electrical rule: a net with power_in pins should be driven by a
+            // power_out pin or a PWR_FLAG.
+            for net in &d.nets {
+                let mut driven = false;
+                let mut pwr_in: Vec<String> = Vec::new();
+                for (r, pin) in &net.pins {
+                    let Some(part) = d.part(r) else { continue };
+                    let is_flag = part.sym.lib_id.contains("PWR_FLAG");
+                    if is_flag {
+                        driven = true;
+                        continue;
                     }
-                    if rep.details.len() < 8 {
-                        rep.details.push(format!("{}: {}", ty, desc));
+                    if let Some(pd) = part.sym.pins.iter().find(|x| &x.num == pin) {
+                        if pd.ptype == "power_out" {
+                            driven = true;
+                        }
+                        if pd.ptype == "power_in" {
+                            pwr_in.push(format!("{}.{}", r, pin));
+                        }
                     }
+                }
+                if !pwr_in.is_empty() && !driven {
+                    push(
+                        &mut rep,
+                        false,
+                        format!("power_in_undriven: net {} pins {}", net.name, pwr_in.join(",")),
+                    );
+                }
+                // two different output pins on the same net: warning
+                let mut outs = Vec::new();
+                for (r, pin) in &net.pins {
+                    if let Some(part) = d.part(r) {
+                        if let Some(pd) = part.sym.pins.iter().find(|x| &x.num == pin) {
+                            if pd.ptype == "output" || pd.ptype == "power_out" {
+                                outs.push(format!("{}.{}", r, pin));
+                            }
+                        }
+                    }
+                }
+                if outs.len() > 1 && !driven {
+                    push(&mut rep, false, format!("multiple_outputs: net {} pins {}", net.name, outs.join(",")));
                 }
             }
         }
     }
     let _ = fs::write(&cache, serde_json::to_string(&ErcCache { hash, report: rep.clone() }).unwrap_or_default());
     Ok(rep)
-}
-
-// ---------------------------------------------------------------- bridge
-
-fn bridge_path() -> &'static str {
-    static P: OnceLock<String> = OnceLock::new();
-    P.get_or_init(|| {
-        let p = std::env::temp_dir().join(format!("sculta-pcb-bridge-{}.py", std::process::id()));
-        let _ = fs::write(&p, include_str!("bridge.py"));
-        p.to_string_lossy().to_string()
-    })
-}
-
-fn bridge(args: &[&str]) -> Result<serde_json::Value, String> {
-    let o = Command::new("python3")
-        .arg(bridge_path())
-        .args(args)
-        .output()
-        .map_err(|e| format!("python3: {}", e))?;
-    let so = String::from_utf8_lossy(&o.stdout);
-    let v: serde_json::Value = serde_json::from_str(so.trim())
-        .map_err(|e| format!("bridge output not JSON ({}): {}", e, so.chars().take(400).collect::<String>()))?;
-    if !o.status.success() || v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
-        return Err(format!(
-            "bridge failed: {}\n{}",
-            v.get("error").and_then(|x| x.as_str()).unwrap_or("unknown error"),
-            String::from_utf8_lossy(&o.stderr).chars().take(300).collect::<String>()
-        ));
-    }
-    Ok(v)
 }
 
 // ---------------------------------------------------------------- board
@@ -638,75 +738,315 @@ fn resolve_footprint(part: &Part) -> Result<(String, String), String> {
     ))
 }
 
-/// Build out/board.kicad_pcb from the design state. Returns placed positions.
-pub fn build_board(st: &State, lib: &SymLib, outdir: &Path) -> Result<BoardReport, String> {
+/// Apply DB-style board patch events (tracks / vias / pad edits / keepouts)
+/// to a board in event order. Fully native — no pcbnew.
+pub fn apply_board_ops(board: &mut kicad_pcb::Board, ops: &[Event]) -> Result<(), String> {
+    for ev in ops {
+        match ev {
+            Event::TrackAdd { net, x1, y1, x2, y2, width, layer } => {
+                board.track_add(
+                    net,
+                    *x1,
+                    *y1,
+                    *x2,
+                    *y2,
+                    width.unwrap_or(0.2),
+                    layer.as_deref().unwrap_or("F.Cu"),
+                );
+            }
+            Event::TrackRemove { x1, y1, x2, y2, net, tol } => {
+                board.track_remove(net.as_deref(), *x1, *y1, *x2, *y2, tol.unwrap_or(0.02));
+            }
+            Event::ViaAdd { net, x, y, size, drill } => {
+                board.via_add(net, *x, *y, size.unwrap_or(0.6), drill.unwrap_or(0.3));
+            }
+            Event::ViaRemove { x, y, tol } => {
+                board.via_remove(*x, *y, tol.unwrap_or(0.02));
+            }
+            Event::PadEdit { reference, pad, from_size, size, from_drill, drill } => {
+                let fs = from_size.map(|a| (a[0], a[1]));
+                let ns = size.map(|a| (a[0], a[1]));
+                board.pad_edit(reference, pad.as_deref(), fs, ns, *from_drill, *drill);
+            }
+            Event::KeepoutAdd { x1, y1, x2, y2, layers, no_pour, no_tracks, no_vias } => {
+                let ls: Vec<String> = if layers.is_empty() {
+                    vec!["F.Cu".to_string(), "B.Cu".to_string()]
+                } else {
+                    layers.clone()
+                };
+                board.keepout_add(
+                    *x1,
+                    *y1,
+                    *x2,
+                    *y2,
+                    &ls,
+                    no_pour.unwrap_or(true),
+                    no_tracks.unwrap_or(false),
+                    no_vias.unwrap_or(false),
+                )?;
+            }
+            Event::KeepoutRemove { x1, y1, x2, y2, tol } => {
+                board.keepout_remove(*x1, *y1, *x2, *y2, tol.unwrap_or(0.02));
+            }
+            Event::ModelSet { reference, path, offset, rotate, scale } => {
+                board.model_set(
+                    reference,
+                    path.as_deref(),
+                    offset.unwrap_or([0.0, 0.0, 0.0]),
+                    rotate.unwrap_or([0.0, 0.0, 0.0]),
+                    scale.unwrap_or([1.0, 1.0, 1.0]),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Build the board in memory from the event state (design + patch ops).
+/// Returns the board plus auto-placed positions.
+fn build_board_inner(
+    st: &State,
+    lib: &SymLib,
+) -> Result<(kicad_pcb::Board, Vec<(String, f64, f64, f64)>, f64, f64), String> {
     let design = st.design(lib).map_err(|e| e.join("\n"))?;
     let rep = design.check();
     if !rep.errors.is_empty() {
         return Err(rep.errors.join("\n"));
     }
-    fs::create_dir_all(outdir).map_err(|e| e.to_string())?;
-    let board = outdir.join("board.kicad_pcb");
-
-    let mut parts_json: Vec<serde_json::Value> = Vec::new();
+    let mut parts: Vec<kicad_pcb::PartSpec> = Vec::with_capacity(design.parts.len());
     for p in &design.parts {
         let (flib, ffp) = resolve_footprint(p)?;
-        let mut obj = serde_json::json!({
-            "ref": p.reference, "value": p.value, "lib": flib, "fp": ffp
+        parts.push(kicad_pcb::PartSpec {
+            reference: p.reference.clone(),
+            value: p.value.clone(),
+            lib: flib,
+            fp: ffp,
+            place: st.place_of(&p.reference),
         });
-        if let Some((x, y, rot)) = st.place_of(&p.reference) {
-            obj["x"] = serde_json::json!(x);
-            obj["y"] = serde_json::json!(y);
-            obj["rot"] = serde_json::json!(rot);
-        }
-        parts_json.push(obj);
     }
-    let nets_json: Vec<serde_json::Value> = design
+    let nets: Vec<kicad_pcb::NetSpec> = design
         .nets
         .iter()
-        .map(|n| {
-            serde_json::json!({
-                "name": n.name,
-                "pins": n.pins.iter().map(|(r, p)| serde_json::json!([r, p])).collect::<Vec<_>>()
-            })
-        })
+        .map(|n| kicad_pcb::NetSpec { name: n.name.clone(), pins: n.pins.clone() })
         .collect();
-    let mut spec = serde_json::json!({
-        "out": board.to_string_lossy(),
-        "parts": parts_json,
-        "nets": nets_json,
-    });
-    if let Some((w, h)) = st.board_size {
-        spec["width"] = serde_json::json!(w);
-        spec["height"] = serde_json::json!(h);
-    }
-    let spec_path = outdir.join("board_spec.json");
-    fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).map_err(|e| e.to_string())?;
+    let root = kicad_pcb::footprint_root();
+    let res = kicad_pcb::build_board(&parts, &nets, st.board_size, &root)?;
+    let mut board = res.board;
+    apply_board_ops(&mut board, &st.board_ops)?;
+    Ok((board, res.places, res.width, res.height))
+}
 
-    let v = bridge(&["build_board", "--spec", spec_path.to_str().unwrap()])?;
-    let report: BoardReport = serde_json::from_value(serde_json::json!({
-        "parts": v["parts"].clone(), "width": v["width"], "height": v["height"]
-    }))
-    .map_err(|e| format!("board report parse: {}", e))?;
-    Ok(report)
+/// Build out/board.kicad_pcb natively from the design state (Rust only; the
+/// python/pcbnew bridge is no longer used for board construction).
+pub fn build_board(st: &State, lib: &SymLib, outdir: &Path) -> Result<BoardReport, String> {
+    let (board, places, width, height) = build_board_inner(st, lib)?;
+    fs::create_dir_all(outdir).map_err(|e| e.to_string())?;
+    board.save(&outdir.join("board.kicad_pcb"))?;
+    Ok(BoardReport {
+        parts: places
+            .into_iter()
+            .map(|(r, x, y, rot)| BoardPart { r#ref: r, x, y, rot })
+            .collect(),
+        width,
+        height,
+    })
+}
+
+/// Build a board from raw parts/nets/footprints without loading schematic
+/// symbols (for imported KiCad PCB placement datasets and board-only flows).
+pub fn build_board_raw(st: &State, outdir: &Path) -> Result<BoardReport, String> {
+    let mut parts: Vec<kicad_pcb::PartSpec> = Vec::with_capacity(st.parts.len());
+    for p in &st.parts {
+        let fp = p
+            .footprint
+            .as_ref()
+            .ok_or_else(|| format!("part {}: footprint required in --no-schematic mode", p.reference))?;
+        let (lib, name) = fp
+            .split_once(':')
+            .ok_or_else(|| format!("part {}: bad footprint `{}` (expected Lib:Name)", p.reference, fp))?;
+        parts.push(kicad_pcb::PartSpec {
+            reference: p.reference.clone(),
+            value: p.value.clone(),
+            lib: lib.to_string(),
+            fp: name.to_string(),
+            place: st.place_of(&p.reference),
+        });
+    }
+    let mut nets: Vec<kicad_pcb::NetSpec> = Vec::new();
+    for (name, pins) in &st.nets {
+        let mut out = Vec::new();
+        for item in pins {
+            if let Some((r, pn)) = item.rsplit_once('.') {
+                out.push((r.to_string(), pn.to_string()));
+            }
+        }
+        nets.push(kicad_pcb::NetSpec { name: name.clone(), pins: out });
+    }
+    let root = kicad_pcb::footprint_root();
+    let res = kicad_pcb::build_board(&parts, &nets, st.board_size, &root)?;
+    let mut board = res.board;
+    apply_board_ops(&mut board, &st.board_ops)?;
+    fs::create_dir_all(outdir).map_err(|e| e.to_string())?;
+    board.save(&outdir.join("board.kicad_pcb"))?;
+    Ok(BoardReport {
+        parts: res
+            .places
+            .into_iter()
+            .map(|(r, x, y, rot)| BoardPart { r#ref: r, x, y, rot })
+            .collect(),
+        width: res.width,
+        height: res.height,
+    })
+}
+
+/// Native auto-placement only (does not write the board): returns final
+/// (reference, x, y, rot) for every part. `include_placed` re-places parts
+/// that already have explicit place events too.
+pub fn autoplace_state(st: &State, lib: &SymLib, include_placed: bool) -> Result<Vec<(String, f64, f64, f64)>, String> {
+    let design = st.design(lib).map_err(|e| e.join("\n"))?;
+    let rep = design.check();
+    if !rep.errors.is_empty() {
+        return Err(rep.errors.join("\n"));
+    }
+    let root = kicad_pcb::footprint_root();
+    let mut parts: Vec<kicad_pcb::PartSpec> = Vec::with_capacity(design.parts.len());
+    for p in &design.parts {
+        let (flib, ffp) = resolve_footprint(p)?;
+        parts.push(kicad_pcb::PartSpec {
+            reference: p.reference.clone(),
+            value: p.value.clone(),
+            lib: flib,
+            fp: ffp,
+            place: if include_placed { None } else { st.place_of(&p.reference) },
+        });
+    }
+    let nets: Vec<kicad_pcb::NetSpec> = design
+        .nets
+        .iter()
+        .map(|n| kicad_pcb::NetSpec { name: n.name.clone(), pins: n.pins.clone() })
+        .collect();
+    let places = kicad_pcb::autoplace(&parts, &nets, st.board_size, &root)?;
+    Ok(places)
+}
+
+// ---------------------------------------------------------------- replay / snapshot
+
+/// Rebuild the board from the event log and compare its geometry fingerprint
+/// with the workspace's `out/board.kicad_pcb`. Pours (zone fill) still go
+/// through pcbnew as a fill engine; everything else is native.
+pub fn replay_board(st: &State, lib: &SymLib, outdir: &Path) -> Result<String, String> {
+    let (board, _places, _w, _h) = build_board_inner(st, lib)?;
+    fs::create_dir_all(outdir).map_err(|e| e.to_string())?;
+    let replay_path = outdir.join("board_replay.kicad_pcb");
+    board.save(&replay_path)?;
+    if !st.pours.is_empty() {
+        apply_pours(&replay_path, &st.pours)?;
+    }
+    let replayed = kicad_pcb::Board::load(&replay_path)?;
+    let current_path = outdir.join("board.kicad_pcb");
+    let mut s = String::new();
+    s.push_str(&format!(
+        "replay fingerprint: {}\n",
+        kicad_pcb::fingerprint(&replayed)
+    ));
+    if !current_path.exists() {
+        s.push_str(&format!("no current board at {} — replay written to {}\n", current_path.display(), replay_path.display()));
+        return Ok(s);
+    }
+    let current = kicad_pcb::Board::load(&current_path)?;
+    let fp_cur = kicad_pcb::fingerprint(&current);
+    s.push_str(&format!("current fingerprint: {}\n", fp_cur));
+    if fp_cur == kicad_pcb::fingerprint(&replayed) {
+        s.push_str("MATCH: event replay reproduces the current board geometry\n");
+    } else {
+        s.push_str("MISMATCH:\n");
+        s.push_str(&kicad_pcb::diff_summary(&current, &replayed));
+    }
+    Ok(s)
+}
+
+/// Compute the patch events needed to turn the event-built board into the
+/// current `out/board.kicad_pcb` (tracks, vias, keepouts, pad edits).
+pub fn snapshot_events(st: &State, lib: &SymLib, outdir: &Path) -> Result<Vec<Event>, String> {
+    let (base, _places, _w, _h) = build_board_inner(st, lib)?;
+    let current_path = outdir.join("board.kicad_pcb");
+    let cur = kicad_pcb::Board::load(&current_path)?;
+
+    // multiset of existing geometry lines in the base (event-built) board
+    let mut have: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for l in kicad_pcb::geometry_lines(&base) {
+        *have.entry(l).or_insert(0) += 1;
+    }
+    let mut take = |line: &str| -> bool {
+        if let Some(n) = have.get_mut(line) {
+            if *n > 0 {
+                *n -= 1;
+                return false; // already present in base
+            }
+        }
+        true
+    };
+
+    let mut out = Vec::new();
+    // pad edits: compare current pads against the event-built board (which
+    // already includes any pad_edit events recorded so far)
+    for (reference, pad, from_size, size, from_drill, drill) in cur.pad_edits_vs(&base) {
+        out.push(Event::PadEdit {
+            reference,
+            pad: Some(pad),
+            from_size: from_size.map(|(a, b)| [a, b]),
+            size: size.map(|(a, b)| [a, b]),
+            from_drill,
+            drill,
+        });
+    }
+    for k in cur.keepouts() {
+        if take(&kicad_pcb::keepout_key(&k)) {
+            out.push(Event::KeepoutAdd {
+                x1: k.x1,
+                y1: k.y1,
+                x2: k.x2,
+                y2: k.y2,
+                layers: k.layers,
+                no_pour: Some(k.no_pour),
+                no_tracks: Some(k.no_tracks),
+                no_vias: Some(k.no_vias),
+            });
+        }
+    }
+    for sg in cur.segments() {
+        let key = kicad_pcb::seg_key(&sg.net, &sg.layer, sg.x1, sg.y1, sg.x2, sg.y2, sg.width);
+        if take(&key) {
+            out.push(Event::TrackAdd {
+                net: sg.net,
+                x1: sg.x1,
+                y1: sg.y1,
+                x2: sg.x2,
+                y2: sg.y2,
+                width: Some(sg.width),
+                layer: Some(sg.layer),
+            });
+        }
+    }
+    for v in cur.vias() {
+        let key = kicad_pcb::via_key(&v.net, v.x, v.y, v.size, v.drill);
+        if take(&key) {
+            out.push(Event::ViaAdd {
+                net: v.net,
+                x: v.x,
+                y: v.y,
+                size: Some(v.size),
+                drill: Some(v.drill),
+            });
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- drc
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-pub struct DrcReport {
-    pub errors: usize,
-    pub warnings: usize,
-    pub unconnected: usize,
-    pub categories: BTreeMap<String, usize>,
-    pub samples: Vec<String>,
-}
-
-impl DrcReport {
-    pub fn clean(&self) -> bool {
-        self.errors == 0 && self.unconnected == 0
-    }
-}
+pub use crate::drc::DrcReport;
 
 #[derive(Serialize, Deserialize)]
 struct DrcCache {
@@ -714,8 +1054,8 @@ struct DrcCache {
     report: DrcReport,
 }
 
-/// DRC cached by board content hash (uuids stripped): an unchanged board
-/// reuses the previous report without spawning kicad-cli.
+/// Native DRC on the board's actual geometry (clearance, widths, via sizes,
+/// edge clearance, hole-to-hole, connectivity). Cached by content hash.
 pub fn run_drc(board: &Path, workdir: &Path) -> Result<DrcReport, String> {
     let hash = crate::util::content_hash(&fs::read_to_string(board).unwrap_or_default());
     let cache = workdir.join("drc.cache.json");
@@ -726,42 +1066,9 @@ pub fn run_drc(board: &Path, workdir: &Path) -> Result<DrcReport, String> {
             }
         }
     }
-    let out = workdir.join("drc.json");
-    let o = Command::new("kicad-cli")
-        .args([
-            "pcb",
-            "drc",
-            "--format",
-            "json",
-            "--output",
-            out.to_str().unwrap(),
-            board.to_str().unwrap(),
-        ])
-        .output()
-        .map_err(|e| format!("kicad-cli: {}", e))?;
-    if !o.status.success() {
-        return Err(format!("kicad-cli pcb drc failed: {}", String::from_utf8_lossy(&o.stderr)));
-    }
-    let txt = fs::read_to_string(&out).map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-    let mut rep = DrcReport::default();
-    if let Some(vs) = v.get("violations").and_then(|x| x.as_array()) {
-        for vio in vs {
-            let sev = vio.get("severity").and_then(|x| x.as_str()).unwrap_or("error");
-            let ty = vio.get("type").and_then(|x| x.as_str()).unwrap_or("?");
-            let desc = vio.get("description").and_then(|x| x.as_str()).unwrap_or("");
-            *rep.categories.entry(ty.to_string()).or_insert(0) += 1;
-            if sev == "error" {
-                rep.errors += 1;
-            } else {
-                rep.warnings += 1;
-            }
-            if rep.samples.len() < 6 && sev == "error" {
-                rep.samples.push(format!("{}: {}", ty, desc));
-            }
-        }
-    }
-    rep.unconnected = v.get("unconnected_items").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+    let brd = kicad_pcb::Board::load(board)?;
+    let data = crate::geom::extract(&brd);
+    let rep = crate::drc::check(&data);
     let _ = fs::write(&cache, serde_json::to_string(&DrcCache { hash, report: rep.clone() }).unwrap_or_default());
     Ok(rep)
 }
@@ -774,84 +1081,34 @@ pub struct RouteReport {
     pub unrouted: usize,
     pub seconds: f64,
     pub drc: DrcReport,
+    pub failed_nets: Vec<String>,
 }
 
-fn find_freerouting() -> Result<String, String> {
-    if let Ok(p) = std::env::var("SCULTA_PCB_FREEROUTING") {
-        if !p.is_empty() {
-            return Ok(p);
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = fs::read_dir(format!("{}/.local/share/easyeda-mcp/routers", home)) {
-        for e in rd.flatten() {
-            for name in ["freerouting-cli", "freerouting"] {
-                let p = e.path().join(name);
-                if p.exists() {
-                    cands.push(p);
-                }
-            }
-        }
-    }
-    cands.sort();
-    if let Some(c) = cands.pop() {
-        return Ok(c.to_string_lossy().to_string());
-    }
-    for n in ["freerouting-cli", "freerouting"] {
-        if Command::new(n).arg("-h").output().is_ok() {
-            return Ok(n.to_string());
-        }
-    }
-    Err("freerouting not found (set SCULTA_PCB_FREEROUTING)".to_string())
-}
-
-/// Add and fill copper pours on an existing board (one bridge call per pour).
+/// Add and fill copper pours natively on an existing board.
 pub fn apply_pours(board: &Path, pours: &[(String, String)]) -> Result<Vec<String>, String> {
-    let mut done = Vec::new();
-    for (net, layer) in pours {
-        bridge(&[
-            "add_pour",
-            "--board",
-            board.to_str().unwrap(),
-            "--net",
-            net,
-            "--layer",
-            layer,
-        ])?;
-        done.push(format!("{}@{}", net, layer));
-    }
+    let mut brd = kicad_pcb::Board::load(board)?;
+    let done = crate::pour::apply_pours(&mut brd, pours)?;
+    brd.save(board)?;
     Ok(done)
 }
 
+/// Native autoroute: clears previous tracks/vias, routes on a 0.1 mm grid,
+/// fills pours, saves and runs native DRC.
 pub fn route_board(board: &Path, outdir: &Path, pours: &[(String, String)]) -> Result<RouteReport, String> {
-    let dsn = outdir.join("board.dsn");
-    let ses = outdir.join("board.ses");
-    let _ = fs::remove_file(&ses);
-    bridge(&["export_dsn", "--board", board.to_str().unwrap(), "--dsn", dsn.to_str().unwrap()])?;
+    route_board_opts(board, outdir, pours, true)
+}
 
-    let fr = find_freerouting()?;
+/// Like `route_board`; `clear_existing=false` keeps track/via patch events
+/// (manual board edits) and treats them as fixed obstacles for the router.
+pub fn route_board_opts(board: &Path, outdir: &Path, pours: &[(String, String)], clear_existing: bool) -> Result<RouteReport, String> {
     let t0 = Instant::now();
-    let o = Command::new("timeout")
-        .args([
-            "180",
-            &fr,
-            "-de",
-            dsn.to_str().unwrap(),
-            "-do",
-            ses.to_str().unwrap(),
-            "-mp",
-            "30",
-            "-l",
-            "en",
-        ])
-        .output()
-        .map_err(|e| format!("freerouting: {}", e))?;
-    if !ses.exists() {
-        let tail: String = String::from_utf8_lossy(&o.stdout).chars().rev().take(400).collect::<String>().chars().rev().collect();
-        return Err(format!("freerouting produced no .ses (status {:?})\n{}", o.status, tail));
+    let mut brd = kicad_pcb::Board::load(board)?;
+    if clear_existing {
+        brd.clear_tracks_vias();
     }
-    bridge(&["import_ses", "--board", board.to_str().unwrap(), "--ses", ses.to_str().unwrap()])?;
+    let res = crate::autoroute::autoroute(&mut brd)?;
+    brd.save(board)?;
+    let _ = outdir;
     if !pours.is_empty() {
         apply_pours(board, pours)?;
     }
@@ -859,109 +1116,27 @@ pub fn route_board(board: &Path, outdir: &Path, pours: &[(String, String)]) -> R
     let routed = drc.clean();
     Ok(RouteReport {
         routed,
-        unrouted: drc.unconnected,
+        unrouted: drc.unconnected.max(res.unrouted),
         seconds: t0.elapsed().as_secs_f64(),
         drc,
+        failed_nets: res.nets_failed,
     })
 }
 
 // ---------------------------------------------------------------- fab / render
 
 pub fn render_board(board: &Path, outdir: &Path) -> Result<Vec<String>, String> {
-    let svg = outdir.join("board.svg");
-    let o = Command::new("kicad-cli")
-        .args([
-            "pcb",
-            "export",
-            "svg",
-            "-o",
-            svg.to_str().unwrap(),
-            "-l",
-            "F.Cu,B.Cu,Edge.Cuts,F.Silkscreen",
-            "--page-size-mode",
-            "2",
-            "--exclude-drawing-sheet",
-            board.to_str().unwrap(),
-        ])
-        .output()
-        .map_err(|e| format!("kicad-cli: {}", e))?;
-    if !o.status.success() {
-        return Err(format!("pcb export svg failed: {}", String::from_utf8_lossy(&o.stderr)));
-    }
-    let mut outs = vec![svg.to_string_lossy().to_string()];
-    let png = outdir.join("board.png");
-    if Command::new("rsvg-convert")
-        .args(["-w", "1400", svg.to_str().unwrap(), "-o", png.to_str().unwrap()])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        outs.push(png.to_string_lossy().to_string());
-    }
-    Ok(outs)
+    let brd = kicad_pcb::Board::load(board)?;
+    let data = crate::geom::extract(&brd);
+    crate::render_pcb::write_board_render(&data, outdir, "board.svg", "board.png", 1400)
 }
 
 pub fn export_fab(st: &State, board: &Path, outdir: &Path) -> Result<Vec<String>, String> {
-    let fab = outdir.join("fab");
-    let _ = fs::remove_dir_all(&fab);
-    fs::create_dir_all(&fab).map_err(|e| e.to_string())?;
-    let run = |args: &[&str]| -> Result<(), String> {
-        let o = Command::new("kicad-cli").args(args).output().map_err(|e| e.to_string())?;
-        if !o.status.success() {
-            return Err(format!("kicad-cli {} failed: {}", args.join(" "), String::from_utf8_lossy(&o.stderr)));
-        }
-        Ok(())
-    };
-    run(&[
-        "pcb",
-        "export",
-        "gerbers",
-        "-o",
-        &format!("{}/", fab.to_string_lossy()),
-        "-l",
-        "F.Cu,B.Cu,F.Silkscreen,B.Silkscreen,F.Mask,B.Mask,Edge.Cuts",
-        board.to_str().unwrap(),
-    ])?;
-    run(&[
-        "pcb",
-        "export",
-        "drill",
-        "-o",
-        &format!("{}/", fab.to_string_lossy()),
-        board.to_str().unwrap(),
-    ])?;
-    let pos = fab.join("pos.csv");
-    run(&[
-        "pcb",
-        "export",
-        "pos",
-        "--format",
-        "csv",
-        "--units",
-        "mm",
-        "-o",
-        pos.to_str().unwrap(),
-        board.to_str().unwrap(),
-    ])?;
-    // BOM
-    let mut bom = String::from("Reference,Value,Footprint\n");
-    for p in &st.parts {
-        let fp = p.footprint.clone().unwrap_or_default();
-        bom.push_str(&format!("{},{},{}\n", p.reference, p.value, fp));
-    }
-    fs::write(fab.join("bom.csv"), bom).map_err(|e| e.to_string())?;
-    // zip
-    let zip = outdir.join("board_fab.zip");
-    let _ = fs::remove_file(&zip);
-    let st = Command::new("zip")
-        .args(["-qr", zip.to_str().unwrap(), "fab"])
-        .current_dir(outdir)
-        .status()
-        .map_err(|e| e.to_string())?;
-    let mut outs: Vec<String> = Vec::new();
-    if st.success() {
-        outs.push(zip.to_string_lossy().to_string());
-    }
-    outs.push(fab.to_string_lossy().to_string());
-    Ok(outs)
+    let brd = kicad_pcb::Board::load(board)?;
+    let bom: Vec<(String, String, String)> = st
+        .parts
+        .iter()
+        .map(|p| (p.reference.clone(), p.value.clone(), p.footprint.clone().unwrap_or_default()))
+        .collect();
+    crate::fab::export_fab_files(&brd, outdir, Some(&bom))
 }

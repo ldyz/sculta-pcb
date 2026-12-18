@@ -62,3 +62,94 @@ pub fn f(v: f64) -> String {
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
+
+// ---------------------------------------------------------------------------
+// Runtime data directories (bundled distribution + environment + system KiCad)
+// ---------------------------------------------------------------------------
+
+fn exe_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    exe.parent().map(|p| p.to_path_buf())
+}
+
+fn bundled_dirs(name: &str) -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    if let Some(dir) = exe_dir() {
+        v.push(dir.join("libs").join(name));
+        v.push(dir.join("kicad").join(name));
+        if let Some(parent) = dir.parent() {
+            v.push(parent.join("libs").join(name));
+            v.push(parent.join("share").join("kicad").join(name));
+        }
+    }
+    v
+}
+
+/// KiCad symbol library directory: env KICAD_SYMBOL_DIR, then bundled
+/// `libs/symbols` next to the executable, then `/usr/share/kicad/symbols`.
+pub fn symbol_dir() -> String {
+    if let Ok(v) = std::env::var("KICAD_SYMBOL_DIR") {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    for c in bundled_dirs("symbols") {
+        if c.is_dir() {
+            return c.to_string_lossy().to_string();
+        }
+    }
+    "/usr/share/kicad/symbols".to_string()
+}
+
+/// KiCad footprint library directory: env KICAD_FOOTPRINT_DIR, then bundled
+/// `libs/footprints`, then `/usr/share/kicad/footprints`.
+pub fn footprint_dir() -> std::path::PathBuf {
+    if let Ok(v) = std::env::var("KICAD_FOOTPRINT_DIR") {
+        if !v.is_empty() {
+            return std::path::PathBuf::from(v);
+        }
+    }
+    for c in bundled_dirs("footprints") {
+        if c.is_dir() {
+            return c;
+        }
+    }
+    std::path::PathBuf::from("/usr/share/kicad/footprints")
+}
+
+/// Candidate 3D model roots in priority order (env vars first, then bundled
+/// `libs/3dmodels`, then per-user and system KiCad paths).
+pub fn model_root_dirs() -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    for k in [
+        "KICAD9_3DMODEL_DIR",
+        "KICAD8_3DMODEL_DIR",
+        "KICAD7_3DMODEL_DIR",
+        "KICAD_3DMODEL_DIR",
+        "KICAD6_3DMODEL_DIR",
+        "KICAD5_3DMODEL_DIR",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            for p in v.split(':') {
+                if !p.is_empty() {
+                    roots.push(std::path::PathBuf::from(p));
+                }
+            }
+        }
+    }
+    for c in bundled_dirs("3dmodels") {
+        roots.push(c);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(std::path::PathBuf::from(format!("{}/.local/share/kicad/3dmodels", home)));
+    }
+    for p in [
+        "/usr/share/kicad/3dmodels",
+        "/usr/share/kicad/packages3d",
+        "/usr/share/kicad/share/kicad/3dmodels",
+    ] {
+        roots.push(std::path::PathBuf::from(p));
+    }
+    roots
+}

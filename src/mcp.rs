@@ -34,6 +34,31 @@ fn arg_f64(args: &Value, k: &str) -> Option<f64> {
     args.get(k).and_then(|v| v.as_f64())
 }
 
+fn arg_bool(args: &Value, k: &str) -> Option<bool> {
+    args.get(k).and_then(|v| v.as_bool())
+}
+
+fn arg_f64_pair(args: &Value, k: &str) -> Option<[f64; 2]> {
+    let a = args.get(k)?.as_array()?;
+    if a.len() < 2 { return None; }
+    Some([a[0].as_f64()?, a[1].as_f64()?])
+}
+
+fn arg_f64_vec3(args: &Value, k: &str) -> Option<[f64; 3]> {
+    let a = args.get(k)?.as_array()?;
+    if a.len() < 3 { return None; }
+    Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+}
+
+fn arg_strings(args: &Value, k: &str) -> Option<Vec<String>> {
+    let a = args.get(k)?.as_array()?;
+    let mut out = Vec::with_capacity(a.len());
+    for v in a {
+        out.push(v.as_str()?.to_string());
+    }
+    Some(out)
+}
+
 impl Server {
     pub fn new(dir: PathBuf, lib: SymLib) -> Self {
         Server { dir, lib }
@@ -107,8 +132,8 @@ impl Server {
             },
             {
                 "name": "sch_render",
-                "description": "Write out/schematic.svg and out/schematic.kicad_sch (one file per page for multi-page designs), then run KiCad ERC (cached by content hash). Use the Read tool on out/schematic.png (and out/schematic_<page>.png) to view.",
-                "inputSchema": {"type": "object", "properties": {"erc": {"type": "boolean", "description": "run kicad-cli ERC (default true)"}}}
+                "description": "Write native out/schematic.svg, out/schematic.png and out/schematic.kicad_sch (one file per page for multi-page designs), then run native ERC (cached by content hash). Use the Read tool on out/schematic.png (and out/schematic_<page>.png) to view.",
+                "inputSchema": {"type": "object", "properties": {"erc": {"type": "boolean", "description": "run native ERC (default true)"}}}
             },
             {
                 "name": "page_set",
@@ -145,7 +170,7 @@ impl Server {
             },
             {
                 "name": "pcb_place",
-                "description": "Move a part on the board to absolute (x, y) mm with optional rotation (deg). Only records the placement; call pcb_route to rebuild+route.",
+                "description": "Move a part on the board to absolute (x, y) mm with optional rotation (deg). Only records the placement; call pcb_route to rebuild+route. Use pcb_place_auto to optimize all movable parts automatically.",
                 "inputSchema": {"type": "object", "properties": {
                     "reference": part,
                     "x": {"type": "number"}, "y": {"type": "number"},
@@ -154,12 +179,12 @@ impl Server {
             },
             {
                 "name": "pcb_check",
-                "description": "Run KiCad DRC on out/board.kicad_pcb (builds the board first if missing). Reports errors, warnings, unconnected items and violation categories.",
+                "description": "Run native Rust DRC on out/board.kicad_pcb (builds the board first if missing). Reports clearance, width, via, edge, hole-to-hole, silkscreen and connectivity violations.",
                 "inputSchema": {"type": "object", "properties": {}}
             },
             {
                 "name": "pcb_route",
-                "description": "Rebuild out/board.kicad_pcb from the design, export DSN, run Freerouting, import SES, run DRC. Only when DRC is clean (0 errors, 0 unconnected) is the design marked routed.",
+                "description": "Rebuild out/board.kicad_pcb from the design and route it natively (Rust grid A* autorouter with rip-up; no external router). Runs native DRC afterwards; only when DRC is clean (0 errors, 0 unconnected) is the design marked routed.",
                 "inputSchema": {"type": "object", "properties": {}}
             },
             {
@@ -169,8 +194,109 @@ impl Server {
             },
             {
                 "name": "export_fab",
-                "description": "Export manufacturing files to out/fab/ (Gerbers, drill, pos.csv, bom.csv) and out/board_fab.zip. Refused unless the board is routed and DRC is clean.",
+                "description": "Export manufacturing files natively to out/fab/ (Gerbers, Excellon drill, pos.csv, bom.csv) and out/board_fab.zip. Refused unless the board is routed and DRC is clean.",
                 "inputSchema": {"type": "object", "properties": {}}
+            },
+            {
+                "name": "pcb_place_auto",
+                "description": "Run native auto-placement (HPWL wirelength + footprint-overlap simulated annealing) for parts without explicit placement, record the resulting place events and rebuild out/board.kicad_pcb. Pass all=true to re-place every part (ignores existing placement).",
+                "inputSchema": {"type": "object", "properties": {
+                    "all": {"type": "boolean", "description": "also re-place parts that already have placement events (default false)"}
+                }}
+            },
+            {
+                "name": "pcb_track_add",
+                "description": "Add a copper track segment between (x1,y1) and (x2,y2) mm on a net (layer default F.Cu, width default 0.2 mm). Recorded as a board patch event; call board_build/route to apply.",
+                "inputSchema": {"type": "object", "properties": {
+                    "net": {"type": "string"}, "x1": {"type": "number"}, "y1": {"type": "number"},
+                    "x2": {"type": "number"}, "y2": {"type": "number"},
+                    "width": {"type": "number"}, "layer": {"type": "string", "enum": ["F.Cu", "B.Cu"]}
+                }, "required": ["net", "x1", "y1", "x2", "y2"]}
+            },
+            {
+                "name": "pcb_track_remove",
+                "description": "Remove track segments matching endpoints (either direction) within tolerance (default 0.02 mm), optionally restricted to a net.",
+                "inputSchema": {"type": "object", "properties": {
+                    "x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"},
+                    "net": {"type": "string"}, "tol": {"type": "number"}
+                }, "required": ["x1", "y1", "x2", "y2"]}
+            },
+            {
+                "name": "pcb_via_add",
+                "description": "Add a through via at (x,y) mm on a net (size default 0.6 mm, drill default 0.3 mm). Recorded as a board patch event.",
+                "inputSchema": {"type": "object", "properties": {
+                    "net": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"},
+                    "size": {"type": "number"}, "drill": {"type": "number"}
+                }, "required": ["net", "x", "y"]}
+            },
+            {
+                "name": "pcb_via_remove",
+                "description": "Remove vias at (x,y) within tolerance (default 0.02 mm).",
+                "inputSchema": {"type": "object", "properties": {
+                    "x": {"type": "number"}, "y": {"type": "number"}, "tol": {"type": "number"}
+                }, "required": ["x", "y"]}
+            },
+            {
+                "name": "pcb_keepout_add",
+                "description": "Add a rectangular keepout region (x1,y1)-(x2,y2) mm. layers defaults to F.Cu+B.Cu; no_pour default true, no_tracks/no_vias default false.",
+                "inputSchema": {"type": "object", "properties": {
+                    "x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"},
+                    "layers": {"type": "array", "items": {"type": "string"}},
+                    "no_pour": {"type": "boolean"}, "no_tracks": {"type": "boolean"}, "no_vias": {"type": "boolean"}
+                }, "required": ["x1", "y1", "x2", "y2"]}
+            },
+            {
+                "name": "pcb_keepout_remove",
+                "description": "Remove keepout rectangles matching (x1,y1)-(x2,y2) within tolerance (default 0.02).",
+                "inputSchema": {"type": "object", "properties": {
+                    "x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"},
+                    "tol": {"type": "number"}
+                }, "required": ["x1", "y1", "x2", "y2"]}
+            },
+            {
+                "name": "pcb_pad_edit",
+                "description": "Edit pad geometry of a footprint (optionally select pad number / match old size or drill). size is [w,h] mm, drill is a diameter in mm.",
+                "inputSchema": {"type": "object", "properties": {
+                    "reference": part, "pad": {"type": "string", "description": "pad number, optional"},
+                    "size": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                    "drill": {"type": "number"},
+                    "from_size": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                    "from_drill": {"type": "number"}
+                }, "required": ["reference"]}
+            },
+            {
+                "name": "pcb_model_set",
+                "description": "Attach/replace a 3D model on a footprint (path e.g. 'Package_SO.3dshapes/SOIC-8_3.9x4.9mm_P1.27mm.step' or a '${KICAD9_3DMODEL_DIR}/...' path; optional offset/rotate/scale [x,y,z]). Omit path to remove all models from the footprint.",
+                "inputSchema": {"type": "object", "properties": {
+                    "reference": part,
+                    "path": {"type": "string"},
+                    "offset": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                    "rotate": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                    "scale": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+                }, "required": ["reference"]}
+            },
+            {
+                "name": "pcb_export_3d",
+                "description": "Export a 3D scene natively: out/<prefix>_3d.obj, out/<prefix>_3d.stl and shaded preview out/<prefix>_3d.png (uses KiCad STEP/WRL/STL/OBJ models, box fallback). Use the Read tool on the PNG to inspect.",
+                "inputSchema": {"type": "object", "properties": {
+                    "prefix": {"type": "string", "description": "output filename prefix, default board"}
+                }}
+            },
+            {
+                "name": "model_search",
+                "description": "Search installed KiCad 3D model libraries (.step/.wrl/.stl/.obj) under KICAD9_3DMODEL_DIR and ~/.local/share/kicad/3dmodels. Returns Library.3dshapes/Name relative to a model root, suitable for pcb_model_set path.",
+                "inputSchema": {"type": "object", "properties": {
+                    "query": {"type": "string", "description": "model name substring, e.g. SOIC-8, 0402"},
+                    "lib": {"type": "string", "description": "optional library folder substring"},
+                    "limit": {"type": "integer", "minimum": 1}
+                }, "required": ["query"]}
+            },
+            {
+                "name": "model_info",
+                "description": "Load a 3D model file (via path or model_search name) and report tessellated triangle count and bounding box; validates STEP/WRL/STL/OBJ parsing.",
+                "inputSchema": {"type": "object", "properties": {
+                    "path": {"type": "string", "description": "model path or Library.3dshapes/Name.ext"}
+                }, "required": ["path"]}
             },
             {
                 "name": "undo",
@@ -217,7 +343,7 @@ impl Server {
                 let query = arg_str(a, "query").unwrap_or_default();
                 let lib = arg_str(a, "lib").unwrap_or_default();
                 let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-                let root = std::env::var("KICAD_FOOTPRINT_DIR").unwrap_or_else(|_| "/usr/share/kicad/footprints".to_string());
+                let root = crate::util::footprint_dir().to_string_lossy().to_string();
                 let res = crate::symlib::search_footprints(&root, &lib, &query, limit);
                 if res.is_empty() {
                     return Ok(format!("no footprints match '{}' (lib '{}')", query, lib));
@@ -335,18 +461,13 @@ impl Server {
                 for svg in svgs {
                     let png = svg.with_extension("png");
                     s.push_str(&format!("svg: {}", svg.display()));
-                    let ok = std::process::Command::new("rsvg-convert")
-                        .args(["-w", "1600", svg.to_str().unwrap(), "-o", png.to_str().unwrap()])
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false);
-                    if ok {
+                    if crate::raster::svg_file_to_png(&svg, &png, 3742, [251, 250, 244]).is_ok() {
                         s.push_str(&format!("  png: {}", png.display()));
                     }
                     s.push('\n');
                 }
                 if a.get("erc").and_then(|v| v.as_bool()).unwrap_or(true) {
-                    let erc = project::run_erc(&self.out().join("schematic.kicad_sch"))?;
+                    let erc = project::run_erc(&st, &self.lib, &self.out())?;
                     s.push_str(&format!("ERC: errors={} warnings={}\n", erc.errors, erc.warnings));
                     for d in &erc.details {
                         s.push_str(&format!("  {}\n", d));
@@ -428,7 +549,7 @@ impl Server {
                 let out = self.out();
                 let rep = project::build_board(&st, &self.lib, &out)?;
                 let board = out.join("board.kicad_pcb");
-                let rr = project::route_board(&board, &out, &st.pours)?;
+                let rr = project::route_board_opts(&board, &out, &st.pours, false)?;
                 if rr.routed {
                     self.append(Event::Routed)?;
                 }
@@ -441,6 +562,9 @@ impl Server {
                     rep.width,
                     rep.height
                 ));
+                if !rr.failed_nets.is_empty() {
+                    s.push_str(&format!("failed nets: {}\n", rr.failed_nets.join(", ")));
+                }
                 Ok(s)
             }
             "pcb_render" => {
@@ -470,6 +594,163 @@ impl Server {
                 }
                 let outs = project::export_fab(&st, &board, &self.out())?;
                 Ok(format!("export complete:\n{}", outs.join("\n")))
+            }
+            "pcb_place_auto" => {
+                let all = arg_bool(a, "all").unwrap_or(false);
+                let st = project::load_state(dir);
+                let places = project::autoplace_state(&st, &self.lib, all)?;
+                let mut recorded = 0usize;
+                for (r, x, y, rot) in &places {
+                    if all || st.place_of(r).is_none() {
+                        self.append(Event::Place { reference: r.clone(), x: *x, y: *y, rot: *rot })?;
+                        recorded += 1;
+                    }
+                }
+                let st2 = project::load_state(dir);
+                let rep = project::build_board(&st2, &self.lib, &self.out())?;
+                let mut s = format!("auto-placed {} part(s); recorded {} place event(s)\n", places.len(), recorded);
+                s.push_str(&format!("board: {} ({} x {} mm)\n", self.out().join("board.kicad_pcb").display(), rep.width, rep.height));
+                for bp in &rep.parts {
+                    s.push_str(&format!("  {} at ({:.2}, {:.2}) rot {}\n", bp.reference(), bp.x, bp.y, bp.rot));
+                }
+                Ok(s)
+            }
+            "pcb_track_add" => {
+                let net = arg_str(a, "net").ok_or("missing net")?;
+                let x1 = arg_f64(a, "x1").ok_or("missing x1")?;
+                let y1 = arg_f64(a, "y1").ok_or("missing y1")?;
+                let x2 = arg_f64(a, "x2").ok_or("missing x2")?;
+                let y2 = arg_f64(a, "y2").ok_or("missing y2")?;
+                let width = arg_f64(a, "width");
+                let layer = arg_str(a, "layer");
+                let st = project::load_state(dir);
+                if !st.nets.iter().any(|(n, _)| n == &net) {
+                    return Err(format!("no such net {}", net));
+                }
+                if let Some(l) = &layer {
+                    if l != "F.Cu" && l != "B.Cu" {
+                        return Err("layer must be F.Cu or B.Cu".to_string());
+                    }
+                }
+                self.append(Event::TrackAdd { net: net.clone(), x1, y1, x2, y2, width, layer: layer.clone() })?;
+                Ok(format!("track on {} ({},{})->({},{}) {}mm layer {} recorded", net, x1, y1, x2, y2, width.unwrap_or(0.2), layer.unwrap_or_else(|| "F.Cu".into())))
+            }
+            "pcb_track_remove" => {
+                let x1 = arg_f64(a, "x1").ok_or("missing x1")?;
+                let y1 = arg_f64(a, "y1").ok_or("missing y1")?;
+                let x2 = arg_f64(a, "x2").ok_or("missing x2")?;
+                let y2 = arg_f64(a, "y2").ok_or("missing y2")?;
+                let net = arg_str(a, "net");
+                let tol = arg_f64(a, "tol");
+                self.append(Event::TrackRemove { x1, y1, x2, y2, net: net.clone(), tol })?;
+                Ok(format!("track remove ({},{})->({},{}) recorded", x1, y1, x2, y2))
+            }
+            "pcb_via_add" => {
+                let net = arg_str(a, "net").ok_or("missing net")?;
+                let x = arg_f64(a, "x").ok_or("missing x")?;
+                let y = arg_f64(a, "y").ok_or("missing y")?;
+                let size = arg_f64(a, "size");
+                let drill = arg_f64(a, "drill");
+                let st = project::load_state(dir);
+                if !st.nets.iter().any(|(n, _)| n == &net) {
+                    return Err(format!("no such net {}", net));
+                }
+                self.append(Event::ViaAdd { net: net.clone(), x, y, size, drill })?;
+                Ok(format!("via on {} at ({},{}) recorded", net, x, y))
+            }
+            "pcb_via_remove" => {
+                let x = arg_f64(a, "x").ok_or("missing x")?;
+                let y = arg_f64(a, "y").ok_or("missing y")?;
+                let tol = arg_f64(a, "tol");
+                self.append(Event::ViaRemove { x, y, tol })?;
+                Ok(format!("via remove at ({},{}) recorded", x, y))
+            }
+            "pcb_keepout_add" => {
+                let x1 = arg_f64(a, "x1").ok_or("missing x1")?;
+                let y1 = arg_f64(a, "y1").ok_or("missing y1")?;
+                let x2 = arg_f64(a, "x2").ok_or("missing x2")?;
+                let y2 = arg_f64(a, "y2").ok_or("missing y2")?;
+                let (x1, x2) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+                let (y1, y2) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
+                let layers = arg_strings(a, "layers").unwrap_or_default();
+                let no_pour = arg_bool(a, "no_pour");
+                let no_tracks = arg_bool(a, "no_tracks");
+                let no_vias = arg_bool(a, "no_vias");
+                self.append(Event::KeepoutAdd { x1, y1, x2, y2, layers, no_pour, no_tracks, no_vias })?;
+                Ok(format!("keepout ({},{})-({},{}) recorded", x1, y1, x2, y2))
+            }
+            "pcb_keepout_remove" => {
+                let x1 = arg_f64(a, "x1").ok_or("missing x1")?;
+                let y1 = arg_f64(a, "y1").ok_or("missing y1")?;
+                let x2 = arg_f64(a, "x2").ok_or("missing x2")?;
+                let y2 = arg_f64(a, "y2").ok_or("missing y2")?;
+                let tol = arg_f64(a, "tol");
+                self.append(Event::KeepoutRemove { x1, y1, x2, y2, tol })?;
+                Ok(format!("keepout remove ({},{})-({},{}) recorded", x1, y1, x2, y2))
+            }
+            "pcb_pad_edit" => {
+                let reference = arg_str(a, "reference").ok_or("missing reference")?;
+                let pad = arg_str(a, "pad");
+                let size = arg_f64_pair(a, "size");
+                let drill = arg_f64(a, "drill");
+                let from_size = arg_f64_pair(a, "from_size");
+                let from_drill = arg_f64(a, "from_drill");
+                if size.is_none() && drill.is_none() {
+                    return Err("nothing to edit: provide size and/or drill".to_string());
+                }
+                let st = project::load_state(dir);
+                if !st.parts.iter().any(|p| p.reference == reference) {
+                    return Err(format!("no such part {}", reference));
+                }
+                self.append(Event::PadEdit { reference: reference.clone(), pad: pad.clone(), from_size, size, from_drill, drill })?;
+                Ok(format!("pad edit on {} recorded", reference))
+            }
+            "pcb_model_set" => {
+                let reference = arg_str(a, "reference").ok_or("missing reference")?;
+                let path = arg_str(a, "path");
+                let offset = arg_f64_vec3(a, "offset");
+                let rotate = arg_f64_vec3(a, "rotate");
+                let scale = arg_f64_vec3(a, "scale");
+                let st = project::load_state(dir);
+                if !st.parts.iter().any(|p| p.reference == reference) {
+                    return Err(format!("no such part {}", reference));
+                }
+                self.append(Event::ModelSet { reference: reference.clone(), path: path.clone(), offset, rotate, scale })?;
+                Ok(match path {
+                    Some(p) => format!("model on {} set to {}", reference, p),
+                    None => format!("models removed from {}", reference),
+                })
+            }
+            "pcb_export_3d" => {
+                let prefix = arg_str(a, "prefix").unwrap_or_else(|| "board".to_string());
+                let board_path = self.out().join("board.kicad_pcb");
+                if !board_path.exists() {
+                    let st = project::load_state(dir);
+                    project::build_board(&st, &self.lib, &self.out())?;
+                }
+                let brd = crate::kicad_pcb::Board::load(&board_path)?;
+                let outs = crate::export3d::export_3d(&brd, &self.out(), &prefix)?;
+                Ok(format!("3D export complete:\n{}", outs.join("\n")))
+            }
+            "model_search" => {
+                let query = arg_str(a, "query").unwrap_or_default();
+                let lib = arg_str(a, "lib").unwrap_or_default();
+                let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                let res = crate::export3d::search_models(&query, &lib, limit);
+                if res.is_empty() {
+                    return Ok(format!("no 3D models match '{}' (lib '{}')", query, lib));
+                }
+                Ok(res.join("\n"))
+            }
+            "model_info" => {
+                let raw = arg_str(a, "path").ok_or("missing path")?;
+                let resolved = crate::export3d::resolve_model_path(&raw)
+                    .unwrap_or_else(|| std::path::PathBuf::from(&raw));
+                let (n, mn, mx) = crate::export3d::model_stats(&resolved)?;
+                Ok(format!(
+                    "file: {}\ntriangles: {}\nbbox: ({:.3},{:.3},{:.3}) .. ({:.3},{:.3},{:.3}) mm",
+                    resolved.display(), n, mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]
+                ))
             }
             "undo" => {
                 let n = a.get("n").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
@@ -543,7 +824,7 @@ impl Server {
                 "protocolVersion": msg.get("params").and_then(|p| p.get("protocolVersion")).and_then(|v| v.as_str()).unwrap_or("2025-06-18"),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "sculta-pcb", "version": "0.1.0" },
-                "instructions": "AI-native schematic+PCB tool. Workflow: design_reset -> part_add/net_set -> (page_set optional) -> sch_check -> sch_render (view schematic.png) -> board_build -> pcb_place (optional) -> pcb_pour (optional) -> pcb_route -> pcb_render (view board.png) -> export_fab. The event log in events.jsonl is the source of truth; `undo` reverts steps."
+                "instructions": "AI-native schematic+PCB tool (all native Rust: ERC, DRC, pours, placement, autorouting, rendering, fab, 3D). Workflow: design_reset -> part_add/net_set -> (page_set optional) -> sch_check -> sch_render (view schematic.png) -> board_build -> pcb_place_auto / pcb_place (optional) -> pcb_pour (optional) -> pcb_route -> pcb_render (view board.png) / pcb_export_3d (view board_3d.png) -> export_fab. AI can also patch the board with pcb_track_add/remove, pcb_via_add/remove, pcb_keepout_add/remove, pcb_pad_edit, pcb_model_set, and discover KiCad symbols/footprints/3D models with sym_search/fp_search/model_search. The event log in events.jsonl is the source of truth; `undo` reverts steps."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": Server::tools() })),

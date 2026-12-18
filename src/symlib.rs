@@ -282,6 +282,19 @@ impl Symbol {
                     }
                 }
             }
+            for a in sub.find_all("arc") {
+                if let (Some(st), Some(mid), Some(en)) = (a.find("start"), a.find("mid"), a.find("end")) {
+                    let nums = |n: &Sexp| -> Option<(f64, f64)> {
+                        Some((num(n.str_at(1), "arc x").ok()?, num(n.str_at(2), "arc y").ok()?))
+                    };
+                    if let (Some(p0), Some(p1), Some(p2)) = (nums(st), nums(mid), nums(en)) {
+                        let pts = crate::geom::arc_points(p0, p1, p2);
+                        if pts.len() >= 2 {
+                            shapes.push(Shape::Poly(pts));
+                        }
+                    }
+                }
+            }
             for c in sub.find_all("circle") {
                 if let (Some(ct), Some(rad)) = (c.find("center"), c.find("radius")) {
                     shapes.push(Shape::Circle {

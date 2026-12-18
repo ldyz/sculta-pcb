@@ -149,11 +149,7 @@ fn handle(mut stream: TcpStream, dir: &Path, lib: &SymLib) {
             } else if name == "schematic.png" && out.join("schematic.svg").is_file() {
                 // render on demand
                 let png = out.join("schematic.png");
-                let ok = std::process::Command::new("rsvg-convert")
-                    .args(["-w", "1600", out.join("schematic.svg").to_str().unwrap(), "-o", png.to_str().unwrap()])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
+                let ok = crate::raster::svg_file_to_png(&out.join("schematic.svg"), &png, 1600, [255, 255, 255]).is_ok();
                 if ok {
                     let _ = lib;
                     match std::fs::read(&png) {

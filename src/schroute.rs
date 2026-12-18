@@ -268,7 +268,7 @@ pub fn route(d: &Design, pos: &[(f64, f64)]) -> Routes {
     let mut maxx = 0.0f64;
     let mut maxy = 0.0f64;
     for (part, &(px, py)) in d.parts.iter().zip(pos) {
-        let (minx, maxx_s, miny, maxy_s) = layout::symbol_extent(&part.sym);
+        let (minx, maxx_s, miny, _maxy_s) = layout::symbol_extent(&part.sym);
         maxx = maxx.max(px + maxx_s);
         maxy = maxy.max(py - miny);
         for pin in &part.sym.pins {

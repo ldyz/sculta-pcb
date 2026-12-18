@@ -6,6 +6,7 @@ use crate::project::Event;
 ///   net <name>: <ref>.<pin>, <ref>.<pin>, ...
 ///   board <w>x<h>            (mm)
 ///   place <ref> <x> <y> [rot] (mm, degrees)
+///   pad_edit <ref> <pad|*> [from <w> <h>] [size <w> <h>] [from_drill <d>] [drill <d>]
 ///   pour  <net> [B.Cu|F.Cu|both]
 ///   page  <name>: ref, ref, ...
 pub fn parse(src: &str) -> Result<Vec<Event>, Vec<String>> {
@@ -95,6 +96,73 @@ pub fn parse(src: &str) -> Result<Vec<Event>, Vec<String>> {
                     }),
                     _ => errors.push(format!("line {}: place coordinates must be numbers", line_no)),
                 }
+            }
+            "pad_edit" => {
+                if t.len() < 3 {
+                    errors.push(format!(
+                        "line {}: expected `pad_edit <ref> <pad|*> [from <w> <h>] [size <w> <h>] [from_drill <d>] [drill <d>]`",
+                        line_no
+                    ));
+                    continue;
+                }
+                let reference = t[1].to_string();
+                let pad = if t[2] == "*" { None } else { Some(t[2].to_string()) };
+                let mut from_size = None;
+                let mut size = None;
+                let mut from_drill = None;
+                let mut drill = None;
+                let mut i = 3;
+                let mut bad = false;
+                while i < t.len() {
+                    match t[i] {
+                        "from" | "size" => {
+                            if i + 2 >= t.len() {
+                                bad = true;
+                                break;
+                            }
+                            let wh = match (t[i + 1].parse::<f64>(), t[i + 2].parse::<f64>()) {
+                                (Ok(w), Ok(h)) => [w, h],
+                                _ => {
+                                    bad = true;
+                                    break;
+                                }
+                            };
+                            if t[i] == "from" { from_size = Some(wh); } else { size = Some(wh); }
+                            i += 3;
+                        }
+                        "from_drill" | "drill" => {
+                            if i + 1 >= t.len() {
+                                bad = true;
+                                break;
+                            }
+                            let d = match t[i + 1].parse::<f64>() {
+                                Ok(d) => d,
+                                Err(_) => {
+                                    bad = true;
+                                    break;
+                                }
+                            };
+                            if t[i] == "from_drill" { from_drill = Some(d); } else { drill = Some(d); }
+                            i += 2;
+                        }
+                        other => {
+                            errors.push(format!("line {}: unknown pad_edit option `{}`", line_no, other));
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if bad {
+                    if errors.last().map(|e| !e.contains("pad_edit option")).unwrap_or(true) {
+                        errors.push(format!("line {}: bad pad_edit arguments", line_no));
+                    }
+                    continue;
+                }
+                if size.is_none() && drill.is_none() {
+                    errors.push(format!("line {}: pad_edit needs size and/or drill", line_no));
+                    continue;
+                }
+                events.push(Event::PadEdit { reference, pad, from_size, size, from_drill, drill });
             }
             "page" => {
                 let rest = line[4..].trim();
