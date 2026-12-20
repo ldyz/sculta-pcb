@@ -136,6 +136,19 @@ fn deflate_zlib(raw: &[u8]) -> Vec<u8> {
     z
 }
 
+/// Encode bytes as a gzip stream (fixed-Huffman DEFLATE, mtime 0).
+pub fn gzip(raw: &[u8]) -> Vec<u8> {
+    let z = deflate_zlib(raw);
+    // zlib header is 2 bytes, Adler-32 trailer is 4 bytes; gzip wraps raw DEFLATE.
+    let body = &z[2..z.len() - 4];
+    let mut out = Vec::with_capacity(body.len() + 18);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0u8, 0, 0, 0, 0, 0, 0xff]);
+    out.extend_from_slice(body);
+    out.extend_from_slice(&crc32(raw).to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out
+}
+
 /// Encode RGB8 pixels into a valid PNG (fixed-Huffman DEFLATE).
 pub fn encode_png_rgb(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
     let stride = w * 3;

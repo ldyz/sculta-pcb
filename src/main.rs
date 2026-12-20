@@ -1,14 +1,20 @@
+#![recursion_limit = "512"]
 mod autoroute;
 mod autoplace;
 mod drc;
+mod drcfix;
+mod easyeda;
 mod dsl;
 mod export3d;
 mod fab;
 mod geom;
+mod gnn;
 mod kicad_pcb;
 mod kicad_import;
 mod kicad_sch;
 mod layout;
+mod libverify;
+mod live;
 mod mcp;
 mod pour;
 mod raster;
@@ -37,7 +43,7 @@ fn usage() {
   sculta-pcb import-kicad <file.kicad_pcb> --spipe OUT.spipe --fp-dir DIR
                                                      import an opened KiCad PCB placement/netlist
   sculta-pcb mcp [--dir WS]                          stdio MCP server (workspace dir, default ./ws)
-  sculta-pcb serve [--dir WS] [--port 7141]          read-only web viewer of the workspace
+  sculta-pcb serve [--dir WS] [--bind ADDR] [--port 7141] read-only/live web viewer of the workspace
   sculta-pcb sym <query> [--limit N]                 search KiCad symbol libraries
   sculta-pcb fingerprint <board.kicad_pcb>           geometry fingerprint (uuid-free) + counts
   sculta-pcb replay [--dir WS]                       rebuild board from events, compare with out/board.kicad_pcb
@@ -46,11 +52,20 @@ fn usage() {
   sculta-pcb dsn <board.kicad_pcb> <out.dsn>         export Specctra DSN natively
   sculta-pcb import-ses <board.kicad_pcb> <in.ses>   import Freerouting SES tracks/vias natively
   sculta-pcb drc <board.kicad_pcb>                   native DRC on a board file
+  sculta-pcb drc-fix <board.kicad_pcb> [--dry-run]   clear KiCad silk/text/edge/isolated-copper warnings
+  sculta-pcb drc-fix --dir WS [--dry-run]            same on the workspace board (records drc_fix event)
+  sculta-pcb lib-verify <path>... [--source DIR|SVG] [--name NAME] [--fp-dir DIR]... [--strict] [--json]
+                                                     verify converted KiCad symbol/footprint libraries
+  sculta-pcb lib-verify <path>... --json             machine-readable verification report
   sculta-pcb route <board.kicad_pcb>                 native autoroute in place
   sculta-pcb render <board.kicad_pcb> [--out DIR]    native SVG/PNG render
   sculta-pcb fab <board.kicad_pcb> [--out DIR]       native Gerber/drill/pos/zip export
+  sculta-pcb easyeda [--dir WS] [<board.kicad_pcb>] [--out FILE.eprj] [--name NAME] [--lcsc CSV]
+                                                     export native EasyEDA Pro .eprj + importable .epro project
   sculta-pcb 3d <board.kicad_pcb> [--out DIR]        native 3D export (OBJ/STL/PNG preview)
   sculta-pcb model-search <query> [--lib L] [--limit N]  search KiCad 3D model libraries
+  sculta-pcb place-gnn <model.npz|default> <candidates.jsonl> [--out FILE] [--top N]
+                                                     native Rust placement-GNN ranking (quality ascending)
   sculta-pcb info                                    show resolved library/model paths
   sculta-pcb version"
     );
@@ -86,12 +101,16 @@ fn main() {
         "dsn" => cmd_dsn(&args[1..]),
         "import-ses" => cmd_import_ses(&args[1..]),
         "drc" => cmd_drc(&args[1..]),
+        "drc-fix" | "drc_fix" => cmd_drc_fix(&args[1..]),
+        "lib-verify" | "lib_verify" => cmd_lib_verify(&args[1..]),
         "route" => cmd_route(&args[1..]),
         "render" => cmd_render(&args[1..]),
         "fab" => cmd_fab(&args[1..]),
+        "easyeda" => cmd_easyeda(&args[1..]),
         "3d" | "export3d" => cmd_3d(&args[1..]),
         "model-search" | "model_search" => cmd_model_search(&args[1..]),
         "model-stats" => cmd_model_stats(&args[1..]),
+        "place-gnn" | "place_gnn" | "gnn-rank" => cmd_place_gnn(&args[1..]),
         "version" | "--version" | "-V" => println!("sculta-pcb 0.1.0"),
         "info" => cmd_info(),
         "help" | "--help" | "-h" => usage(),
@@ -174,6 +193,7 @@ fn cmd_board(args: &[String]) {
     };
     let ws = parse_flag(args, "--out").map(PathBuf::from).unwrap_or_else(|| default_out(&file));
     let out = project::outdir_of(&ws);
+    crate::live::init(&out);
     let no_route = has_flag(args, "--no-route");
     let no_fab = has_flag(args, "--no-fab");
     let no_schematic = has_flag(args, "--no-schematic");
@@ -214,7 +234,7 @@ fn cmd_board(args: &[String]) {
     for bp in &rep.parts {
         println!("  {} at ({:.2}, {:.2}) rot {}", bp.reference(), bp.x, bp.y, bp.rot);
         if st.place_of(bp.reference()).is_none() {
-            let ev = Event::Place { reference: bp.reference().to_string(), x: bp.x, y: bp.y, rot: bp.rot };
+            let ev = Event::Place { reference: bp.reference().to_string(), x: bp.x, y: bp.y, rot: bp.rot, side: None };
             st.apply(&ev);
             events.push(ev);
         }
@@ -306,9 +326,10 @@ fn cmd_mcp(args: &[String]) {
 
 fn cmd_serve(args: &[String]) {
     let dir = parse_flag(args, "--dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("ws"));
+    let bind = parse_flag(args, "--bind").unwrap_or_else(|| "127.0.0.1".to_string());
     let port: u16 = parse_flag(args, "--port").and_then(|s| s.parse().ok()).unwrap_or(7141);
     let lib = make_lib();
-    if let Err(e) = viewer::serve(dir, port, lib) {
+    if let Err(e) = viewer::serve(dir, &bind, port, lib) {
         fatal(e);
     }
 }
@@ -493,12 +514,150 @@ fn cmd_drc(args: &[String]) {
     }
 }
 
+fn fmt_fix_report(rep: &crate::drcfix::FixReport) -> String {
+    let mut s = format!(
+        "drc-fix: resized={} silk_clipped={} silk_removed={} text_moved={} text_hidden={} isolated_removed={}",
+        rep.text_resized, rep.silk_clipped, rep.silk_removed, rep.texts_moved, rep.texts_hidden, rep.isolated_removed
+    );
+    for d in rep.details.iter().take(60) {
+        s.push_str(&format!("\n  {}", d));
+    }
+    if rep.details.len() > 60 {
+        s.push_str(&format!("\n  ... ({} more)", rep.details.len() - 60));
+    }
+    s
+}
+
+fn cmd_drc_fix(args: &[String]) {
+    let dry = has_flag(args, "--dry-run");
+    if let Some(d) = parse_flag(args, "--dir") {
+        let dir = PathBuf::from(d);
+        let lib = make_lib();
+        let out = project::outdir_of(&dir);
+        let board = out.join("board.kicad_pcb");
+        let mut st = project::load_state(&dir);
+        if !dry && !st.drc_fix {
+            if let Err(e) = project::append_event(&dir, &Event::DrcFix) {
+                fatal(e);
+            }
+            st.drc_fix = true;
+        }
+        let mut brd = match kicad_pcb::Board::load(&board) {
+            Ok(b) => b,
+            Err(_) => match project::build_board_unfixed(&st, &lib) {
+                Ok(b) => b,
+                Err(e) => fatal(e),
+            },
+        };
+        let rep = crate::drcfix::fix_board(&mut brd);
+        if !dry {
+            if let Some(parent) = board.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = brd.save(&board) {
+                fatal(e);
+            }
+            println!("wrote {}", board.display());
+            match project::render_board(&board, &out) {
+                Ok(outs) => println!("rendered: {}", outs.join(" ")),
+                Err(e) => eprintln!("WARN: render failed: {}", e),
+            }
+            if st.routed {
+                match project::export_fab(&st, &board, &out) {
+                    Ok(outs) => println!("fab: {}", outs.join(" ")),
+                    Err(e) => eprintln!("WARN: fab failed: {}", e),
+                }
+            }
+        }
+        println!("{}", fmt_fix_report(&rep));
+        return;
+    }
+    let Some(board) = args.iter().find(|a| !a.starts_with('-')) else {
+        usage();
+        std::process::exit(2);
+    };
+    let path = Path::new(board);
+    match crate::drcfix::fix_file(path, !dry) {
+        Ok(rep) => {
+            if !dry {
+                println!("wrote {}", path.display());
+            }
+            println!("{}", fmt_fix_report(&rep));
+        }
+        Err(e) => fatal(e),
+    }
+}
+
+
+fn cmd_lib_verify(args: &[String]) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut opts = crate::libverify::Options::default();
+    let mut as_json = false;
+    let mut verbose = false;
+    let mut strict = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source" => {
+                let Some(v) = args.get(i + 1) else { fatal("--source needs a path"); };
+                opts.source = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--name" => {
+                let Some(v) = args.get(i + 1) else { fatal("--name needs a value"); };
+                opts.name = Some(v.clone());
+                i += 2;
+            }
+            "--fp-dir" => {
+                let Some(v) = args.get(i + 1) else { fatal("--fp-dir needs a path"); };
+                opts.fp_dirs.push(PathBuf::from(v));
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--verbose" | "-v" => {
+                verbose = true;
+                i += 1;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            a if a.starts_with('-') => fatal(format!("unknown lib-verify option {}", a)),
+            a => {
+                paths.push(PathBuf::from(a));
+                i += 1;
+            }
+        }
+    }
+    opts.strict = strict;
+    if paths.is_empty() {
+        fatal("lib-verify needs at least one .kicad_sym / .kicad_mod / .pretty / directory path");
+    }
+    let rep = crate::libverify::verify_paths(&paths, &opts);
+    if as_json {
+        match serde_json::to_string_pretty(&rep) {
+            Ok(s) => println!("{}", s),
+            Err(e) => fatal(format!("json: {}", e)),
+        }
+    } else {
+        print!("{}", crate::libverify::format_report(&rep, verbose || !rep.ok));
+    }
+    if rep.failed() {
+        std::process::exit(1);
+    }
+}
+
 fn cmd_route(args: &[String]) {
     let Some(board) = args.iter().find(|a| !a.starts_with('-')) else { usage(); std::process::exit(2); };
     let path = PathBuf::from(board);
     let out = parse_flag(args, "--out").map(PathBuf::from).unwrap_or_else(|| path.parent().unwrap_or(Path::new(".")).to_path_buf());
+    crate::live::init(&out);
     match project::route_board(&path, &out, &[]) {
         Ok(rr) => {
+            crate::live::publish_board_file(&path, "route", &format!("route complete: {} unrouted", rr.unrouted), true);
             println!("ROUTE: {} unrouted={} in {:.2}s", if rr.routed { "CLEAN" } else { "INCOMPLETE" }, rr.unrouted, rr.seconds);
             println!("DRC: errors={} warnings={} unconnected={}", rr.drc.errors, rr.drc.warnings, rr.drc.unconnected);
             if !rr.failed_nets.is_empty() {
@@ -571,6 +730,54 @@ fn cmd_fab(args: &[String]) {
 }
 
 
+fn cmd_easyeda(args: &[String]) {
+    let flags = ["--dir", "--out", "--name", "--lcsc"];
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if flags.contains(&args[i].as_str()) {
+            i += 2;
+            continue;
+        }
+        if !args[i].starts_with('-') {
+            positional.push(args[i].clone());
+        }
+        i += 1;
+    }
+    let dir = parse_flag(args, "--dir").map(PathBuf::from);
+    let board = if let Some(p) = positional.first() {
+        PathBuf::from(p)
+    } else if let Some(d) = &dir {
+        d.join("out/board.kicad_pcb")
+    } else {
+        usage();
+        std::process::exit(2);
+    };
+    let out = parse_flag(args, "--out").map(PathBuf::from).unwrap_or_else(|| crate::easyeda::default_out_for(&board));
+    let name = parse_flag(args, "--name").unwrap_or_else(|| {
+        board.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string())
+            .or_else(|| board.file_stem().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "board".to_string())
+    });
+    let lcsc = parse_flag(args, "--lcsc").map(PathBuf::from).or_else(|| {
+        let cands = [
+            dir.as_ref().map(|d| d.join("fab/bom_lcsc.csv")),
+            board.parent().map(|p| p.join("fab/bom_lcsc.csv")),
+            board.parent().and_then(|p| p.parent()).map(|p| p.join("fab/bom_lcsc.csv")),
+        ];
+        cands.into_iter().flatten().find(|p| p.is_file())
+    });
+    let design = dir.and_then(|d| {
+        let st = crate::project::load_state(&d);
+        let lib = make_lib();
+        st.design(&lib).ok()
+    });
+    match crate::easyeda::export(&board, &out, &name, design.as_ref(), lcsc.as_deref()) {
+        Ok(msg) => println!("{}", msg),
+        Err(e) => fatal(e),
+    }
+}
+
 fn cmd_info() {
     use std::path::Path;
     let count_ext = |dir: &Path, ext: &str| -> usize {
@@ -609,4 +816,110 @@ fn cmd_info() {
         }
     }
     println!("active 3d model root: {}", crate::export3d::model_roots().into_iter().find(|r| r.is_dir()).map(|p| p.to_string_lossy().to_string()).unwrap_or_default());
+    match crate::gnn::PlaceGnn::load_default() {
+        Some(m) => println!("{}", m.describe()),
+        None => println!("place GNN: disabled/unavailable"),
+    }
+}
+
+fn cmd_place_gnn(args: &[String]) {
+    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let model_arg = positional.first().map(|s| s.as_str()).unwrap_or("default");
+    let data = match positional.get(1) {
+        Some(p) => p.as_str(),
+        None => {
+            usage();
+            std::process::exit(2);
+        }
+    };
+    let model = if model_arg == "default" || model_arg == "auto" || model_arg == "-" {
+        match crate::gnn::PlaceGnn::load_default() {
+            Some(m) => m,
+            None => fatal("no place GNN model available"),
+        }
+    } else {
+        match crate::gnn::PlaceGnn::from_file(model_arg) {
+            Ok(m) => m,
+            Err(e) => fatal(e),
+        }
+    };
+    let raw = match std::fs::read_to_string(data) {
+        Ok(s) => s,
+        Err(e) => fatal(format!("cannot read {}: {}", data, e)),
+    };
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if r.get("nodes").and_then(|v| v.as_array()).map(|a| a.is_empty()).unwrap_or(true) {
+            continue;
+        }
+        if r.get("nets").and_then(|v| v.as_array()).is_none() || r.get("feat").is_none() {
+            continue;
+        }
+        rows.push(r);
+    }
+    if rows.is_empty() {
+        fatal("no usable candidate rows with graph/features");
+    }
+    let preds = match crate::gnn::rank_rows(&model, &rows) {
+        Ok(p) => p,
+        Err(e) => fatal(e),
+    };
+    let mut recs: Vec<(f64, serde_json::Value)> = Vec::with_capacity(rows.len());
+    for (i, (r, p)) in rows.iter().zip(preds.iter()).enumerate() {
+        let hpwl = r.get("hpwl").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let overlap = r.get("overlap").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let edge = r.get("edge").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let attract = r.get("attract").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let cross = r.get("cross").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let heur = hpwl + overlap + edge + attract + 5.0 * cross;
+        recs.push((
+            p[3],
+            serde_json::json!({
+                "idx": i,
+                "board_id": r.get("board_id").and_then(|v| v.as_str()).unwrap_or("?"),
+                "tag": r.get("tag").and_then(|v| v.as_str()).unwrap_or("?"),
+                "perturbed": r.get("perturbed").and_then(|v| v.as_bool()).unwrap_or(false),
+                "pred_unrouted": p[0].max(0.0),
+                "pred_p_bad": crate::gnn::sigmoid(p[1]),
+                "pred_cost_log": p[2],
+                "pred_quality": p[3],
+                "heur": heur,
+            }),
+        ));
+    }
+    recs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    println!("{}", model.describe());
+    println!("rows={}", recs.len());
+    println!("rank  tag             quality    p_bad   unr_pred  cost_log    heur");
+    let top: usize = parse_flag(args, "--top").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let show = if top > 0 { top.min(recs.len()) } else { recs.len() };
+    for (k, (_, rec)) in recs.iter().take(show).enumerate() {
+        println!(
+            "{:4}  {:14} {:9.3} {:7.3} {:8.3} {:8.3} {:8.2}",
+            k + 1,
+            rec["tag"].as_str().unwrap_or("?"),
+            rec["pred_quality"].as_f64().unwrap_or(0.0),
+            rec["pred_p_bad"].as_f64().unwrap_or(0.0),
+            rec["pred_unrouted"].as_f64().unwrap_or(0.0),
+            rec["pred_cost_log"].as_f64().unwrap_or(0.0),
+            rec["heur"].as_f64().unwrap_or(0.0)
+        );
+    }
+    if let Some(out) = parse_flag(args, "--out") {
+        use std::io::Write;
+        match std::fs::File::create(&out) {
+            Ok(mut f) => {
+                for (_, rec) in &recs {
+                    let _ = writeln!(f, "{}", rec);
+                }
+                println!("ranked -> {}", out);
+            }
+            Err(e) => fatal(format!("cannot write {}: {}", out, e)),
+        }
+    }
 }

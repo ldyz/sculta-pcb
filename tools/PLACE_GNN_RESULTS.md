@@ -356,3 +356,86 @@ held-out 候选池重排（`clean_pick / exact_best / cost_regret`，括号为�
 - 超参 GPU 扫描：h96/head32/q_weight1.0/lr.003 反而下降（base model_q .907，bg .907）；h64+8 seeds 最佳，保留 `data/place_gnn_pairwise_r4.npz`（base）与 `data/place_gnn_pairwise_r4_bg.npz`（bg），预测 `data/place_syn_kicad_r4_preds.jsonl` / `..._bg_preds.jsonl`；旧基线备份为 `..._cpu_baseline.*`。
 - 433 实板零样本仍未解决：新 base/bg 仍选 final（rs9 分别排第 15 / 13），几何/拥塞特征与唯一 CLEAN 候选 rs9 的矛盾依旧。
 - 回归：`cargo test --release --offline` 9 passed。
+
+## Stage 4：加深 GNN + Rust 原生推理（2026-12-19）
+
+### 架构扫描（204 板 / 2754 行，5 folds group-by repo，8 seeds，240 epochs）
+
+在相同数据/超参下把 GCN 从 2 层加深到 3/4 层并测试残差：
+
+| 架构 | all model_q clean/exact/regret | real | real_old | real_r4 | syn | base pool clean/exact/regret | bad AUC |
+|---|---|---|---|---|---|---|---|
+| L2 base（Stage 3） | .925/.851/.043 | .951/.858/.029 | .959/.820/.028 | .939/.919/.030 | .842/.825/.097 | — | .837（h64 base） |
+| L3 | .932/.861/.042 | .959/.870/.030 | .959/.840/.032 | .959/.919/.028 | .842/.825/.084 | .838/.800/.065 | .817 |
+| L3 residual | .919/.856/.046 | — | — | — | — | .811/.800/.059 | .807 |
+| **L4 residual** | **.932/.866/.043** | **.959/.877/.026** | **.959/.840/.024** | **.959/.935/.029** | .842/.825/.104 | **.865/.825/.068** | .802 |
+| heuristic | .888/.812/.086 | .919/.821/.075 | .905/.780/.081 | .939/.887/.066 | .789/.775/.130 | .811/.775/.108 | — |
+
+- 残差在 3 层时下降、4 层时最好；4 层残差在真实板 exact/regret 与 base 池 clean_pick 均为最佳，选定为默认模型。
+- 最终模型：全量 2754 行 + 8 seeds + `--layers 4 --residual`，`data/place_gnn.npz`（1.2 MB 未压缩，内嵌进 Rust 二进制）。
+- 433 零样本：仍选 final（rs9 排第 5，较 L2 第 15 有改善，但未解决）。
+
+### Rust 原生推理
+
+- `src/gnn.rs` 纯 std 实现 ZIP/Deflate/NPY 读取与 4 层残差 GCN 前向（支持新旧权重 schema），`src/autoplace.rs` 在 RS+final 候选池上直接调用，默认无需 Python/GPU。
+- Rust vs Python（`place_rank.py`）对 4 层新模型 33 个 433 候选：排序完全一致，最大绝对差 quality 7.1e-7 / p_bad 5.9e-9 / unr 1.3e-6 / cost_log 6.5e-7。
+- 推理耗时（含进程启动与 JSON 解析）：33 候选 0.11 s；2754 行 4.8 s；自动布局内每候选毫秒级。
+- Intel UHD 630 缺少 OpenCL/oneAPI/Level Zero 运行时（仅 Vulkan ICD，离线无 Rust Vulkan crate），且 CPU 已足够快，因此不启用 GPU 推理；训练用 RTX 3060 CUDA（训练期间暂停本地大模型服务，完成后恢复）。
+- 自动布局端到端：`blinker555` / `regulator7805` / 433 模板全部 `ROUTE: CLEAN`、DRC 0/0/0；`SCULTA_PCB_PLACE_GNN=off` 可回退启发式。
+- 布线 GNN 工具与 `autoroute.rs` 中的 route-GNN 钩子已删除（不再用 GNN 布线）。
+
+## Stage 5：特征/关系图升级、数据扩展与 GNN 局部搜索（2026-12-19）
+
+### 特征 v2（46 节点 + 41 标量）与多关系图
+
+- Rust `src/autoplace.rs::placement_feat` 与 Python `place_gnn.py::build_node_features/build_scalar_features` 同步扩到 **46 节点特征 / 41 标量**，并保持 `candidate_row` / `gnn::featurize` 逐项镜像：
+  - 节点新增：`foreign_pads_2mm`、`min_pad_gap`（2mm 内跨网焊盘最近间距）、`cong_at_part`（器件铜 bbox 内拥塞）、`cong_escape`（1.5mm 逃逸环带拥塞）、`net_path_cong`（所属网络 L 路径平均拥塞）；
+  - 标量新增：板宽高比/器件密度、fanout 统计、`multi_net_frac`、bbox overlap、`cong_over1_frac` / `cong_over2_frac` / `cong_p99`、`min_part_gap`、`fixed_net_frac`。
+- 关系图：`build_adjacency(..., relations=3)` 输出 3 个归一化通道——(0) 同网 clique、(1) 强 proximity `<1mm`、(2) 弱 proximity `1–2mm`（每通道 top-10 截断 + 自环，`D^-1/2 (A+I) D^-1/2`）；GCN 每层每关系独立权重 `g{l}_W{r}`。`n_rel=1` 保留旧的合并图。
+- 兼容性：npz 保存 `node_names/scalar_names`，Rust `gnn.rs` 与 Python `load_ensemble_npz/place_rank.py` 按名字索引当前特征列，旧 v1 模型仍可加载（已回归验证排序一致）。
+- 工具：`tools/refresh_features.py` 复用保留的 `cand.spipe` 用新二进制重算特征（不重布线、保留标签），支持 `/tmp/sculta_kicad*` + `/tmp/sculta_place*`、v2/v3/v3b 板号与 workdir summary 优先映射。
+
+### 数据扩展与严格分组
+
+- 回收旧合成板缺失的 `b17_*` 工作目录：重刷 2747 行（原 r4 2754 行仅排除有歧义的 `k234` 7 行）。
+- 新增真实板：
+  - `data/place_dataset_kicad_v3.jsonl` → 刷新为 `..._v3_v2.jsonl`：4 板 / 20 行（`k363–k366`）；
+  - `data/place_dataset_kicad_v3b.jsonl` → 刷新为 `..._v3b_v2.jsonl`：24 板 / 96 行（`k367–k390`，中等规模板，16 attempts）；
+  - 合并 `data/place_dataset_v2_all.jsonl`：**2863 行 / 231 板**（合成 1080 行/40 板 + 真实 1783 行/191 板；clean 1943 / bad 920；attempts: 16×1466, 64×928, 8×175, None×152, 24×142）。
+- `place_gnn.py` 新增可选 `--attempt-weight`：按 `sqrt(label_attempts/16)` 裁剪 [0.5,1.5] 加权各损失；实测在 repo 分组下 model_q clean_pick 0.926→0.914、AUC 0.828→0.836，排序略降，默认关闭，仅作实验开关。
+- 严格分组：同时报告 `--group-by repo` 与更严格的 `--group-by owner`，并保持 `--group-by board` 仅作诊断。
+
+### CV 结果（2863 行 / 231 板，5 folds，L4 residual h64 pairwise，2 seeds，repo 分组）
+
+| 配置 | bad AUC / acc | unr MAE / corr | clean cost MAE / corr | model_q clean_pick / exact / regret | heuristic | real model_q | real_v3 (28 板) |
+|---|---|---|---|---|---|---|---|
+| **rel=1（部署）** | .847 / .781 | 3.439 / +.807 | .5565 / +.598 | **.919 / .847 / .038** | .903 / .825 / .086 | .946 / .852 / .023 | .960 / .929 / .029 |
+| rel=3 h48 | .844 / .782 | 3.668 / +.759 | **.5132 / +.628** | .892 / .843 / .041 | .903 / .825 / .086 | .912 / .847 / .031 | 1.000 / .964 / .042 |
+| rel=1 owner 分组（2767 行子集） | .841 / .788 | 3.457 / +.805 | .6057 / +.471 | .908 / .834 / .040 | .890 / .810 / .085 | — | — |
+| 旧 28 特征 rel=1（对照 r4 2754 行） | .816 / .769 | 4.566 / +.661 | .5811 / +.446 | .901 / .842 / .044 | .888 / .812 / .086 | — | — |
+
+- v2 特征显著改善回归/分类（unrouted MAE 4.57→3.44，corr .661→.807，bad AUC .816→.847）与重排（rel=1 model_q clean_pick .901→.926 on 2767-row split；合并后 .919 vs 启发式 .903；真实板 real_v3 .960 vs 启发式 1.000 但 cost_regret .029 vs .098）。
+- 3 关系图在 h48 下成本回归最好（cost MAE .513）、但整体重排 clean_pick 低于单通道合并图；单通道图本身已含同网 clique + proximity，故最终部署选择 **L4 residual, h64, rel=1**。
+- 部署模型：`data/place_gnn.npz`（全量 2863 行，8 seeds，未压缩 1.29MB；旧模型备份 `data/place_gnn_v1.npz`）。Rust 原生推理与 Python `place_rank.py` 在 120 行样本上最大绝对差：unrouted 2.9e-7、p_bad 1.1e-7、cost_log 1.3e-6、quality 8.4e-7。
+
+### GNN 引导的局部搜索（Rust `auto_place`）
+
+- 在候选池 GNN 重排之后新增 generate-and-rank 束搜索：`mutate_layout`（合法平移 0.5/1/2/3.5/6mm、90/180/270° 旋转、交换两个可移动器件、向邻接质心移动；保证板内且无 bbox 重叠）→ `candidate_row` + `model.score_row` 打分 → 精英 beam 保留（默认 `rounds=6, muts=10, beam=3`；`SCULTA_PCB_AP_GNN_ROUNDS/MUTS/BEAM` 可调，`SCULTA_PCB_AP_GNN_SEARCH=0` 关闭）。
+- **启发式一致性门控**（`SCULTA_PCB_AP_GNN_HEUR_GATE`，默认开启）：只有同时满足 `GNN q < 池最优` 且 `真实布局启发式代价 < 池选中布局的启发式代价` 的变异才进入 beam/被采纳。原因：在 6 块 held-out 真实板（k391+ 未入训练）上，无门控搜索 5/6 板铜成本升高（+0.3%～+12%）、1 板把 CLEAN 变成 4 个 DRC 错误——局部变异偏离候选池分布且代理模型误差会被 beam 累积。
+- 门控后端到端（16 attempts 布线）：
+
+| 板 | 关（启发式/池重排） | 门控搜索 | 变化 |
+|---|---|---|---|
+| b0 iharhl/airy | INCOMPLETE 7err, cost 441.62 | 同左, 441.62 | 0 |
+| b1 0xmanidev/mani-s-hackpad | CLEAN, 588.01 | 同左, 588.01 | 0 |
+| b2 bablokb/pcb-pico-en-control | INCOMPLETE 4err, 435.58 | 同左, 435.52 | 0 |
+| b3 cnYui/SimWorld | CLEAN, 124.16 | 同左, 124.16 | 0 |
+| b4 gauravmm/HierarchicalPcb | CLEAN, 419.96 | **CLEAN, 411.49** | **-2.0%** |
+| b5 ryanhulke/nuclear-fusor | CLEAN, 356.03 | 同左, 356.03 | 0 |
+
+  - 门控版 6 板中 1 板改进、5 板持平、0 板退化；其余板 `accepted=0`（`auto_place` 基线本身已被 polish 到局部最优，局部变异很少同时降低 GNN q 与真实代价）。仍保留门控关闭开关供后续扩充 hard-negative 训练数据后再评估。
+
+### 回归
+
+- `cargo test --release`：10 passed / 0 failed。
+- 训练期间暂停 `strata-qwen4-uncensored.service` 释放显存，完成后已重启。

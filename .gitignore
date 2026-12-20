@@ -1,6 +1,8 @@
 /target/
 /ws/
+/ws-*/
 /data/
+/jlc-upload/
 **/__pycache__/
 *.pyc
 *.spcb/

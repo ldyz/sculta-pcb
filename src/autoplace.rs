@@ -954,6 +954,153 @@ fn box_dist(a: Box4, b: Box4) -> f64 {
     (gx * gx + gy * gy).sqrt()
 }
 
+/// GNN-guided local search helpers: legal local mutations of a placement
+/// layout for surrogate evaluation with the native GNN (quality output).
+
+fn boxes_overlap(a: Box4, b: Box4) -> bool {
+    let eps = 1e-4;
+    a.0 < b.1 - eps && b.0 < a.1 - eps && a.2 < b.3 - eps && b.2 < a.3 - eps
+}
+
+fn part_adjacency(n: usize, nets: &[PlaceNet]) -> Vec<Vec<usize>> {
+    let mut adj = vec![Vec::new(); n];
+    for net in nets {
+        let mut parts: Vec<usize> = net.pins.iter().map(|(pi, _)| *pi).filter(|&i| i < n).collect();
+        parts.sort_unstable();
+        parts.dedup();
+        if parts.len() < 2 {
+            continue;
+        }
+        for &a in &parts {
+            for &b in &parts {
+                if a != b && !adj[a].contains(&b) {
+                    adj[a].push(b);
+                }
+            }
+        }
+    }
+    adj
+}
+
+fn bbox_center(b: Box4) -> (f64, f64) {
+    (0.5 * (b.0 + b.1), 0.5 * (b.2 + b.3))
+}
+
+fn mutate_layout(
+    parts: &[PlacePart],
+    parent: &[(f64, f64, f64)],
+    movable: &[usize],
+    region: (f64, f64),
+    adj: &[Vec<usize>],
+    rng: &mut Rng,
+) -> Option<Vec<(f64, f64, f64)>> {
+    let n = parts.len();
+    if movable.is_empty() {
+        return None;
+    }
+    let cur_boxes: Vec<Box4> = (0..n)
+        .map(|i| world_box(parts[i].bbox, parent[i].0, parent[i].1, parent[i].2))
+        .collect();
+    let cur_centers: Vec<(f64, f64)> = cur_boxes.iter().map(|&b| bbox_center(b)).collect();
+    let eps = 1e-4;
+
+    let inside = |b: Box4| -> bool {
+        b.0 >= -eps && b.2 >= -eps && b.1 <= region.0 + eps && b.3 <= region.1 + eps
+    };
+    let clear_of = |nb: Box4, me: usize, skip: Option<usize>| -> bool {
+        for j in 0..n {
+            if j == me || Some(j) == skip {
+                continue;
+            }
+            if boxes_overlap(nb, cur_boxes[j]) {
+                return false;
+            }
+        }
+        true
+    };
+
+    for _attempt in 0..16 {
+        let a = movable[(rng.next() as usize) % movable.len()];
+        let mode = rng.next() % 100;
+        if mode < 50 {
+            // local translation at a random scale
+            let scale_idx = (rng.next() % 5) as usize;
+            let mag = [0.5, 1.0, 2.0, 3.5, 6.0][scale_idx] * rng.range(0.6, 1.4);
+            let ang = rng.range(0.0, std::f64::consts::TAU);
+            let nx = parent[a].0 + ang.cos() * mag;
+            let ny = parent[a].1 + ang.sin() * mag;
+            let nb = world_box(parts[a].bbox, nx, ny, parent[a].2);
+            if inside(nb) && clear_of(nb, a, None) {
+                let mut c = parent.to_vec();
+                c[a] = (nx, ny, parent[a].2);
+                return Some(c);
+            }
+        } else if mode < 66 {
+            // rotate by 90/180/270 degrees
+            let steps = 1 + (rng.next() % 3);
+            let nr = (parent[a].2 + 90.0 * steps as f64).rem_euclid(360.0);
+            let nb = world_box(parts[a].bbox, parent[a].0, parent[a].1, nr);
+            if inside(nb) && clear_of(nb, a, None) {
+                let mut c = parent.to_vec();
+                c[a] = (parent[a].0, parent[a].1, nr);
+                return Some(c);
+            }
+        } else if mode < 80 && movable.len() >= 2 {
+            // swap the positions (bbox centers) of two movable parts
+            let b = movable[(rng.next() as usize) % movable.len()];
+            if b == a {
+                continue;
+            }
+            let (cax, cay) = cur_centers[a];
+            let (cbx, cby) = cur_centers[b];
+            let ax = parent[a].0 + (cbx - cax);
+            let ay = parent[a].1 + (cby - cay);
+            let bx = parent[b].0 + (cax - cbx);
+            let by = parent[b].1 + (cay - cby);
+            let nba = world_box(parts[a].bbox, ax, ay, parent[a].2);
+            let nbb = world_box(parts[b].bbox, bx, by, parent[b].2);
+            if inside(nba) && inside(nbb) && clear_of(nba, a, Some(b)) && clear_of(nbb, b, Some(a)) {
+                let mut c = parent.to_vec();
+                c[a] = (ax, ay, parent[a].2);
+                c[b] = (bx, by, parent[b].2);
+                return Some(c);
+            }
+        } else if !adj[a].is_empty() {
+            // move toward the centroid of connected parts
+            let (mut sx, mut sy) = (0.0, 0.0);
+            for &nb_i in &adj[a] {
+                sx += cur_centers[nb_i].0;
+                sy += cur_centers[nb_i].1;
+            }
+            let k = adj[a].len() as f64;
+            let tx = sx / k - cur_centers[a].0;
+            let ty = sy / k - cur_centers[a].1;
+            let dist = (tx * tx + ty * ty).sqrt();
+            if dist < 0.05 {
+                continue;
+            }
+            let frac = rng.range(0.2, 0.75).min(6.0 / dist);
+            let nx = parent[a].0 + tx * frac;
+            let ny = parent[a].1 + ty * frac;
+            let nb = world_box(parts[a].bbox, nx, ny, parent[a].2);
+            if inside(nb) && clear_of(nb, a, None) {
+                let mut c = parent.to_vec();
+                c[a] = (nx, ny, parent[a].2);
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+fn layout_pose_key(pos: &[(f64, f64, f64)]) -> String {
+    let mut s = String::with_capacity(pos.len() * 12);
+    for (x, y, r) in pos {
+        s.push_str(&format!("{:.1},{:.1},{:.0};", x * 10.0, y * 10.0, r.rem_euclid(360.0)));
+    }
+    s
+}
+
 /// Extra placement features aimed at routability: copper gap to ICs, fanout
 /// ring intrusion, local pad crowding, IC-pin escape blockage and net bbox
 /// overlap.  These complement the cheap HPWL/crossing proxies.
@@ -1044,16 +1191,26 @@ fn placement_feat(prob: &Problem, parts: &[PlacePart], pos: &[(f64, f64, f64)]) 
     let mut pad_close_1mm = 0usize;
     let mut pad_close_06mm = 0usize;
     let mut foreign_pads_1mm = vec![0usize; n];
+    let mut foreign_pads_2mm = vec![0usize; n];
+    let mut min_pad_gap = vec![3.0f64; n];
     for a in 0..all_pads.len() {
         for b in (a + 1)..all_pads.len() {
             if all_pads[a].0 == all_pads[b].0 {
                 continue;
             }
+            let pa = all_pads[a].0;
+            let pb = all_pads[b].0;
             let d = ((all_pads[a].1 - all_pads[b].1).powi(2) + (all_pads[a].2 - all_pads[b].2).powi(2)).sqrt();
+            min_pad_gap[pa] = min_pad_gap[pa].min(d);
+            min_pad_gap[pb] = min_pad_gap[pb].min(d);
+            if d < 2.0 {
+                foreign_pads_2mm[pa] += 1;
+                foreign_pads_2mm[pb] += 1;
+            }
             if d < 1.0 {
                 pad_close_1mm += 1;
-                foreign_pads_1mm[all_pads[a].0] += 1;
-                foreign_pads_1mm[all_pads[b].0] += 1;
+                foreign_pads_1mm[pa] += 1;
+                foreign_pads_1mm[pb] += 1;
                 if d < 0.6 {
                     pad_close_06mm += 1;
                 }
@@ -1182,7 +1339,8 @@ fn placement_feat(prob: &Problem, parts: &[PlacePart], pos: &[(f64, f64, f64)]) 
     let cgh = ((rh / gcell).ceil() as usize).max(1);
     let mut cong_grid = vec![0.0f64; cgw * cgh];
     let mut mst_len = 0.0f64;
-    for net in &prob.nets {
+    let mut net_path_cells: Vec<Vec<usize>> = vec![Vec::new(); prob.nets.len()];
+    for (ni, net) in prob.nets.iter().enumerate() {
         if net.len() < 2 {
             continue;
         }
@@ -1236,8 +1394,9 @@ fn placement_feat(prob: &Problem, parts: &[PlacePart], pos: &[(f64, f64, f64)]) 
             let c1: f64 = p1.iter().map(|&idx| cong_grid[idx]).sum();
             let c2: f64 = p2.iter().map(|&idx| cong_grid[idx]).sum();
             let chosen = if c1 <= c2 { p1 } else { p2 };
-            for idx in chosen {
+            for &idx in &chosen {
                 cong_grid[idx] += 1.0;
+                net_path_cells[ni].push(idx);
             }
             in_tree[j] = true;
         }
@@ -1251,6 +1410,65 @@ fn placement_feat(prob: &Problem, parts: &[PlacePart], pos: &[(f64, f64, f64)]) 
         .copied()
         .unwrap_or(cong_max)
         .min(cong_max);
+    let cong_p99 = cong_sorted
+        .get(((cong_sorted.len() as f64) * 0.99) as usize)
+        .copied()
+        .unwrap_or(cong_max)
+        .min(cong_max);
+    let cong_over1_frac = cong_grid.iter().filter(|&&v| v > 1.0).count() as f64 / (cong_grid.len().max(1) as f64);
+    let cong_over2_frac = cong_grid.iter().filter(|&&v| v > 2.0).count() as f64 / (cong_grid.len().max(1) as f64);
+    // Per-node routing-aware features from the congestion grid.
+    let mut cong_at_part = vec![0.0f64; n];
+    let mut cong_escape = vec![0.0f64; n];
+    for i in 0..n {
+        let c = cus[i];
+        let (mut at_s, mut at_n, mut es_s, mut es_n) = (0.0f64, 0usize, 0.0f64, 0usize);
+        let mut cy = 0usize;
+        while cy < cgh {
+            let py = (cy as f64 + 0.5) * gcell;
+            let mut cx = 0usize;
+            while cx < cgw {
+                let px = (cx as f64 + 0.5) * gcell;
+                let v = cong_grid[cy * cgw + cx];
+                if px >= c.0 && px <= c.1 && py >= c.2 && py <= c.3 {
+                    at_s += v;
+                    at_n += 1;
+                } else if px >= c.0 - 1.5 && px <= c.1 + 1.5 && py >= c.2 - 1.5 && py <= c.3 + 1.5 {
+                    es_s += v;
+                    es_n += 1;
+                }
+                cx += 1;
+            }
+            cy += 1;
+        }
+        cong_at_part[i] = if at_n > 0 { at_s / at_n as f64 } else { 0.0 };
+        cong_escape[i] = if es_n > 0 { es_s / es_n as f64 } else { 0.0 };
+    }
+    // Mean final congestion along each net's greedy L-paths, attributed to its parts.
+    let mut net_path_cong: Vec<Option<f64>> = vec![None; prob.nets.len()];
+    for (ni, cells) in net_path_cells.iter().enumerate() {
+        if !cells.is_empty() {
+            let sum: f64 = cells.iter().map(|&ix| cong_grid[ix]).sum();
+            net_path_cong[ni] = Some(sum / cells.len() as f64);
+        }
+    }
+    let mut part_path_cong_sum = vec![0.0f64; n];
+    let mut part_path_cong_cnt = vec![0usize; n];
+    for (ni, net) in prob.nets.iter().enumerate() {
+        if let Some(v) = net_path_cong[ni] {
+            let mut seen = vec![false; n];
+            for np in net.iter() {
+                if !seen[np.part] {
+                    seen[np.part] = true;
+                    part_path_cong_sum[np.part] += v;
+                    part_path_cong_cnt[np.part] += 1;
+                }
+            }
+        }
+    }
+    let net_path_cong_node: Vec<f64> = (0..n)
+        .map(|i| if part_path_cong_cnt[i] > 0 { part_path_cong_sum[i] / part_path_cong_cnt[i] as f64 } else { 0.0 })
+        .collect();
     let cong_overflow = |cap: f64| -> f64 {
         cong_grid.iter().map(|&v| (v - cap).max(0.0)).sum()
     };
@@ -1261,6 +1479,7 @@ fn placement_feat(prob: &Problem, parts: &[PlacePart], pos: &[(f64, f64, f64)]) 
 
     let denom = (rw * rh).max(1e-9);
     let mut node_extra = Vec::with_capacity(n);
+    let mut min_part_gap = 3.0f64;
     for i in 0..n {
         let mut min_gap = 3.0f64;
         let mut min_ic_gap = 3.0f64;
@@ -1270,6 +1489,7 @@ fn placement_feat(prob: &Problem, parts: &[PlacePart], pos: &[(f64, f64, f64)]) 
             }
             let d = box_dist(cus[i], cus[j]);
             min_gap = min_gap.min(d);
+            min_part_gap = min_part_gap.min(d);
             if prob.ic[i] != prob.ic[j] {
                 min_ic_gap = min_ic_gap.min(d);
             }
@@ -1278,6 +1498,11 @@ fn placement_feat(prob: &Problem, parts: &[PlacePart], pos: &[(f64, f64, f64)]) 
             "min_cu_gap": min_gap,
             "nearest_ic_gap": min_ic_gap,
             "foreign_pads_1mm": foreign_pads_1mm[i],
+            "foreign_pads_2mm": foreign_pads_2mm[i],
+            "min_pad_gap": min_pad_gap[i],
+            "cong_at_part": cong_at_part[i],
+            "cong_escape": cong_escape[i],
+            "net_path_cong": net_path_cong_node[i],
             "ray_blocked_short_frac": if part_ray_total[i] > 0 { part_ray_short[i] as f64 / part_ray_total[i] as f64 } else { 0.0 },
             "ray_blocked_long_frac": if part_ray_total[i] > 0 { part_ray_long[i] as f64 / part_ray_total[i] as f64 } else { 0.0 },
         }));
@@ -1310,15 +1535,17 @@ fn placement_feat(prob: &Problem, parts: &[PlacePart], pos: &[(f64, f64, f64)]) 
         "cong_overflow3": cong_overflow3,
         "cong_overflow4": cong_overflow4,
         "cong_sq": cong_sq,
+        "cong_over1_frac": cong_over1_frac,
+        "cong_over2_frac": cong_over2_frac,
+        "cong_p99": cong_p99,
+        "min_part_gap": min_part_gap,
     });
     (value, node_extra)
 }
 
-fn dump_ap_candidate(prob: &Problem, parts: &[PlacePart], tag: &str, cand: &[(f64, f64, f64)]) {
-    let dir = match std::env::var("SCULTA_PCB_AP_DUMP_DIR") {
-        Ok(d) => d,
-        Err(_) => return,
-    };
+/// Build the JSON row describing a placement candidate (shared by the dataset
+/// dump and the native GNN rernaker; the schema must match tools/place_gnn.py).
+fn candidate_row(prob: &Problem, parts: &[PlacePart], tag: &str, cand: &[(f64, f64, f64)]) -> serde_json::Value {
     let (h, o, e, a) = prob.breakdown(cand);
     let cross = prob.crossings(cand);
     let mut poses = serde_json::Map::new();
@@ -1358,7 +1585,7 @@ fn dump_ap_candidate(prob: &Problem, parts: &[PlacePart], tag: &str, cand: &[(f6
         }
     }
     let (rw, rh) = prob.region;
-    let row = serde_json::json!({
+    serde_json::json!({
         "tag": tag,
         "hpwl": h, "overlap": o, "edge": e, "attract": a, "cross": cross,
         "poses": poses,
@@ -1366,12 +1593,26 @@ fn dump_ap_candidate(prob: &Problem, parts: &[PlacePart], tag: &str, cand: &[(f6
         "nodes": nodes,
         "nets": nets,
         "feat": feat,
-    });
+    })
+}
+
+fn dump_ap_candidate(prob: &Problem, parts: &[PlacePart], tag: &str, cand: &[(f64, f64, f64)]) {
+    let dir = match std::env::var("SCULTA_PCB_AP_DUMP_DIR") {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let row = candidate_row(prob, parts, tag, cand);
     let path = std::path::Path::new(&dir).join("rs_candidates.jsonl");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         use std::io::Write;
         let _ = writeln!(f, "{}", row);
     }
+}
+
+fn place_gnn_cached() -> Option<&'static crate::gnn::PlaceGnn> {
+    use std::sync::OnceLock;
+    static MODEL: OnceLock<Option<crate::gnn::PlaceGnn>> = OnceLock::new();
+    MODEL.get_or_init(crate::gnn::PlaceGnn::load_default).as_ref()
 }
 
 /// Place parts. `board` Some((w,h)) constrains everything to that rectangle;
@@ -1487,6 +1728,7 @@ pub fn auto_place(parts: &[PlacePart], nets: &[PlaceNet], board: Option<(f64, f6
     let mut best = init.clone();
     let mut best_cost = prob.cost(&best);
     if !movable.is_empty() {
+    crate::live::layout_frame(parts, &best, region, "initial packing", 0, 1, false);
     for chain in 0..chains {
         // Half the chains start from the initial packing, half refine the best.
         let mut cur = if chain % 2 == 0 { init.clone() } else { best.clone() };
@@ -1529,6 +1771,15 @@ pub fn auto_place(parts: &[PlacePart], nets: &[PlaceNet], board: Option<(f64, f6
                 }
             }
         }
+        crate::live::layout_frame(
+            parts,
+            &best,
+            region,
+            &format!("SA chain {}/{}", chain + 1, chains),
+            chain + 1,
+            chains,
+            false,
+        );
     }
     // Coordinate-descent refinement sweeps on the best SA layout.
     if !movable.is_empty() && std::env::var("SCULTA_PCB_AP_NOSWEEP").is_err() {
@@ -1543,8 +1794,11 @@ pub fn auto_place(parts: &[PlacePart], nets: &[PlaceNet], board: Option<(f64, f6
             }
         }
     }
+    crate::live::layout_frame(parts, &best, region, "coordinate polish", 1, 1, false);
     }
     let mut best_total = prob.cost(&best) + cross_w * (prob.crossings(&best) as f64);
+    // Candidate pool for the native GNN reranker: every RS restart + final.
+    let mut cand_pool: Vec<(String, Vec<(f64, f64, f64)>, f64)> = Vec::new();
     if !movable.is_empty() {
         let rs: usize = std::env::var("SCULTA_PCB_AP_RS")
             .ok()
@@ -1616,7 +1870,18 @@ pub fn auto_place(parts: &[PlacePart], nets: &[PlaceNet], board: Option<(f64, f6
                     eprintln!("AP_RS {} {:.1}->{:.1} hpwl={:.1} ov={:.1} ed={:.1} at={:.1} cross={}", r, c0, c1_final, h, o, e, a, cross);
                 }
                 let total = c1_final + cross_w * (cross as f64);
-                dump_ap_candidate(&prob, parts, &format!("rs{}", r), &cand);
+                let tag = format!("rs{}", r);
+                dump_ap_candidate(&prob, parts, &tag, &cand);
+                crate::live::layout_frame(
+                    parts,
+                    &cand,
+                    region,
+                    &format!("RS restart {}/{}", r + 1, rs),
+                    r + 1,
+                    rs,
+                    false,
+                );
+                cand_pool.push((tag, cand.clone(), total));
                 if total < best_total - 1e-6 {
                     best = cand;
                     best_cost = c1_final;
@@ -1637,6 +1902,169 @@ pub fn auto_place(parts: &[PlacePart], nets: &[PlaceNet], board: Option<(f64, f6
         }
     }
     dump_ap_candidate(&prob, parts, "final", &best);
+    crate::live::layout_frame(parts, &best, region, "search finalists", 1, 1, false);
+    // Native Rust GNN rerank over {RS candidates, heuristic final}.  The
+    // model is loaded once (env SCULTA_PCB_PLACE_GNN overrides; 0/off
+    // disables; otherwise bundled/located place_gnn.npz).
+    if !cand_pool.is_empty() {
+        let final_total = prob.cost(&best) + cross_w * (prob.crossings(&best) as f64);
+        cand_pool.push(("final".to_string(), best.clone(), final_total));
+        if let Some(model) = place_gnn_cached() {
+            let debug = std::env::var("SCULTA_PCB_AP_DEBUG").is_ok();
+            let mut scored: Vec<(f64, usize, String, Vec<(f64, f64, f64)>)> = Vec::with_capacity(cand_pool.len());
+            for (i, (tag, cand, _)) in cand_pool.iter().enumerate() {
+                let row = candidate_row(&prob, parts, tag, cand);
+                match model.score_row(&row) {
+                    Ok(out) => {
+                        if debug {
+                            eprintln!(
+                                "AP_GNN {} q={:.3} p_bad={:.3} unr={:.2} cost={:.2}",
+                                tag, out[3], crate::gnn::sigmoid(out[1]), out[0].max(0.0), out[2]
+                            );
+                        }
+                        scored.push((out[3], i, tag.clone(), cand.clone()));
+                    }
+                    Err(e) => {
+                        if debug {
+                            eprintln!("AP_GNN {} failed: {}", tag, e);
+                        }
+                    }
+                }
+            }
+            if let Some((q, _, tag, cand)) = scored
+                .iter()
+                .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            {
+                if debug {
+                    eprintln!("AP_GNN selected {} (quality {:.3})", tag, q);
+                }
+                best = cand.clone();
+                crate::live::layout_frame(
+                    parts,
+                    &best,
+                    region,
+                    &format!("GNN selected {} (q={:.3})", tag, q),
+                    1,
+                    1,
+                    false,
+                );
+            }
+            // GNN-guided local search (generate-and-rank beam): mutate the
+            // best layouts, keep a small elite beam ranked by the GNN itself.
+            // Enabled by default when a model and movable parts exist; set
+            // SCULTA_PCB_AP_GNN_SEARCH=0 to disable.
+            let gs_on = !matches!(
+                std::env::var("SCULTA_PCB_AP_GNN_SEARCH").ok().as_deref(),
+                Some("0") | Some("off") | Some("false") | Some("none")
+            );
+            if gs_on && movable.len() >= 2 && !scored.is_empty() {
+                let rounds: usize = std::env::var("SCULTA_PCB_AP_GNN_ROUNDS")
+                    .ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+                let muts: usize = std::env::var("SCULTA_PCB_AP_GNN_MUTS")
+                    .ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+                let beam_w: usize = std::env::var("SCULTA_PCB_AP_GNN_BEAM")
+                    .ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+                if rounds > 0 && muts > 0 {
+                    let heur_gate = !matches!(
+                        std::env::var("SCULTA_PCB_AP_GNN_HEUR_GATE").ok().as_deref(),
+                        Some("0") | Some("off") | Some("false") | Some("none")
+                    );
+                    let base_heur = prob.cost(&best) + cross_w * (prob.crossings(&best) as f64);
+                    scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    let mut beam: Vec<(f64, Vec<(f64, f64, f64)>)> = scored
+                        .iter()
+                        .take(beam_w.max(1))
+                        .map(|(q, _, _, c)| (*q, c.clone()))
+                        .collect();
+                    let mut best_q = beam[0].0;
+                    let mut best_gs = beam[0].1.clone();
+                    let mut gs_tag: Option<String> = None;
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    for (_, _, _, c) in &scored {
+                        seen.insert(layout_pose_key(c));
+                    }
+                    let adj = part_adjacency(parts.len(), nets);
+                    let mut rng = Rng(0x5151_9A3C_7711_F00Du64);
+                    let mut evals = 0usize;
+                    let mut accepted = 0usize;
+                    for _round in 0..rounds {
+                        let mut proposals: Vec<(f64, Vec<(f64, f64, f64)>)> = Vec::new();
+                        for _ in 0..muts {
+                            let parent_idx = if beam.len() > 1 && (rng.next() % 3 == 0) {
+                                (rng.next() as usize) % beam.len()
+                            } else {
+                                0
+                            };
+                            if let Some(cand) = mutate_layout(parts, &beam[parent_idx].1, &movable, region, &adj, &mut rng) {
+                                let key = layout_pose_key(&cand);
+                                if !seen.insert(key) {
+                                    continue;
+                                }
+                                let row = candidate_row(&prob, parts, "gs", &cand);
+                                match model.score_row(&row) {
+                                    Ok(out) => {
+                                        evals += 1;
+                                        let q = out[3];
+                                        if heur_gate {
+                                            let ch = prob.cost(&cand)
+                                                + cross_w * (prob.crossings(&cand) as f64);
+                                            if ch >= base_heur - 1e-6 {
+                                                continue;
+                                            }
+                                        }
+                                        proposals.push((q, cand));
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        proposals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                        if let Some((q, cand)) = proposals.first() {
+                            let worse = beam.last().map(|x| x.0).unwrap_or(f64::INFINITY);
+                            if *q < worse - 1e-9 {
+                                beam.push((*q, cand.clone()));
+                                beam.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                                beam.truncate(beam_w.max(1));
+                                accepted += 1;
+                                if *q < best_q - 1e-9 {
+                                    best_q = *q;
+                                    best_gs = cand.clone();
+                                    gs_tag = Some(format!("gs{}", _round));
+                                    crate::live::layout_frame(
+                                        parts,
+                                        &best_gs,
+                                        region,
+                                        &format!("GNN search round {}/{} q={:.3}", _round + 1, rounds, *q),
+                                        _round + 1,
+                                        rounds,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some(tag) = gs_tag {
+                        // Record the searched winner for offline inspection/data.
+                        dump_ap_candidate(&prob, parts, &tag, &best_gs);
+                        if debug {
+                            eprintln!("AP_GNN_SEARCH rounds={} muts={} evals={} accepted={} best_q={:.3} (pool {:.3})",
+                                rounds, muts, evals, accepted, best_q, scored[0].0);
+                        }
+                        let pool_best_q = scored[0].0;
+                        if best_q < pool_best_q - 1e-9 {
+                            best = best_gs;
+                            if debug {
+                                eprintln!("AP_GNN_SEARCH selected {} (quality {:.3})", tag, best_q);
+                            }
+                        }
+                    } else if debug {
+                        eprintln!("AP_GNN_SEARCH rounds={} muts={} evals={} accepted={} no improvement over pool {:.3}",
+                            rounds, muts, evals, accepted, scored[0].0);
+                    }
+                }
+            }
+        }
+    }
     if std::env::var("SCULTA_PCB_AP_DEBUG").is_ok() {
         let (h, o, e, a) = prob.breakdown(&best);
         let cr = prob.crossings(&best);
@@ -1668,5 +2096,6 @@ pub fn auto_place(parts: &[PlacePart], nets: &[PlaceNet], board: Option<(f64, f6
             for (h, nm) in rows.iter().take(12) { eprintln!("  net {:.1} {}", h, nm); }
         }
     }
+    crate::live::layout_frame(parts, &best, region, "placement complete", 1, 1, true);
     best
 }

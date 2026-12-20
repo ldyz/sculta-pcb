@@ -157,10 +157,9 @@ fn copper_layer(data: &BoardData, layer: &str, file_fn: &str, path: &Path) -> Re
             g.region(&p.shape.polygon());
         }
     }
-    if layer == "F.Cu" {
-        for v in &data.vias {
-            g.flash(v.x, v.y, v.size);
-        }
+    // through-vias appear on every copper layer
+    for v in &data.vias {
+        g.flash(v.x, v.y, v.size);
     }
     g.render(path, file_fn)
 }
@@ -337,8 +336,22 @@ pub fn export_fab_files(board: &Board, outdir: &Path, bom_rows: Option<&[(String
     let _ = fs::remove_dir_all(&fab);
     fs::create_dir_all(&fab).map_err(|e| e.to_string())?;
     let data = geom::extract(board);
-    copper_layer(&data, "F.Cu", "Copper,L1,Top", &fab.join("board-F_Cu.gtl"))?;
-    copper_layer(&data, "B.Cu", "Copper,L2,Bot", &fab.join("board-B_Cu.gbl"))?;
+    let layers = data.copper_layers.clone();
+    let nlayers = layers.len();
+    let mut copper_attrs: Vec<serde_json::Value> = Vec::new();
+    for (i, layer) in layers.iter().enumerate() {
+        let (fname, ffn) = if i == 0 {
+            ("board-F_Cu.gtl".to_string(), "Copper,L1,Top".to_string())
+        } else if i == nlayers - 1 {
+            (format!("board-{}.gbl", layer.replace('.', "_")), format!("Copper,L{},Bot", i + 1))
+        } else {
+            (format!("board-{}.g{}", layer.replace('.', "_"), i), format!("Copper,L{},Inr", i + 1))
+        };
+        copper_layer(&data, layer, &ffn, &fab.join(&fname))?;
+        copper_attrs.push(serde_json::json!({
+            "Path": fname, "FileFunction": ffn, "FilePolarity": "Positive"
+        }));
+    }
     mask_layer(&data, "F.Mask", "Soldermask,Top", &fab.join("board-F_Mask.gts"))?;
     mask_layer(&data, "B.Mask", "Soldermask,Bot", &fab.join("board-B_Mask.gbs"))?;
     silk_layer(&data, true, "Legend,Top", &fab.join("board-F_Silkscreen.gto"))?;
@@ -376,21 +389,24 @@ pub fn export_fab_files(board: &Board, outdir: &Path, bom_rows: Option<&[(String
     fs::write(fab.join("bom.csv"), bom).map_err(|e| e.to_string())?;
 
     // job file (minimal Gerber job JSON)
+    let mut attrs = copper_attrs;
+    attrs.extend([
+        serde_json::json!({"Path": "board-F_Mask.gts", "FileFunction": "Soldermask,Top", "FilePolarity": "Negative"}),
+        serde_json::json!({"Path": "board-B_Mask.gbs", "FileFunction": "Soldermask,Bot", "FilePolarity": "Negative"}),
+        serde_json::json!({"Path": "board-F_Silkscreen.gto", "FileFunction": "Legend,Top", "FilePolarity": "Positive"}),
+        serde_json::json!({"Path": "board-B_Silkscreen.gbo", "FileFunction": "Legend,Bot", "FilePolarity": "Positive"}),
+        serde_json::json!({"Path": "board-Edge_Cuts.gm1", "FileFunction": "Profile,NP", "FilePolarity": "Positive"}),
+    ]);
     let job = serde_json::json!({
         "Header": {
             "GenerationSoftware": {"Vendor": "sculta-pcb", "Application": "sculta-pcb", "Version": "0.1"},
             "FileFormat": "Gerber",
             "FileFunction": "PCB"
         },
-        "FilesAttributes": [
-            {"Path": "board-F_Cu.gtl", "FileFunction": "Copper,L1,Top", "FilePolarity": "Positive"},
-            {"Path": "board-B_Cu.gbl", "FileFunction": "Copper,L2,Bot", "FilePolarity": "Positive"},
-            {"Path": "board-F_Mask.gts", "FileFunction": "Soldermask,Top", "FilePolarity": "Negative"},
-            {"Path": "board-B_Mask.gbs", "FileFunction": "Soldermask,Bot", "FilePolarity": "Negative"},
-            {"Path": "board-F_Silkscreen.gto", "FileFunction": "Legend,Top", "FilePolarity": "Positive"},
-            {"Path": "board-B_Silkscreen.gbo", "FileFunction": "Legend,Bot", "FilePolarity": "Positive"},
-            {"Path": "board-Edge_Cuts.gm1", "FileFunction": "Profile,NP", "FilePolarity": "Positive"}
-        ]
+        "GeneralSpecs": {
+            "LayerNumber": nlayers
+        },
+        "FilesAttributes": attrs
     });
     fs::write(fab.join("board-job.gbrjob"), serde_json::to_string_pretty(&job).unwrap_or_default()).map_err(|e| e.to_string())?;
 

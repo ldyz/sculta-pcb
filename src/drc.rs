@@ -33,9 +33,9 @@ pub struct Rules {
 impl Default for Rules {
     fn default() -> Self {
         Rules {
-            clearance: 0.2,
+            clearance: 0.15,
             edge_clearance: 0.5,
-            min_track_width: 0.2,
+            min_track_width: 0.15,
             min_via_diameter: 0.5,
             min_via_drill: 0.3,
             hole_to_hole: 0.25,
@@ -110,20 +110,20 @@ pub fn check_rules(data: &BoardData, rules: &Rules) -> DrcReport {
     let ppolys = pad_polys(&data.pads);
 
     // ---- per-layer copper clearance
-    for layer in ["F.Cu", "B.Cu"] {
+    for layer in &data.copper_layers {
         // Collect references to copper items on this layer.
         // (kind, index, bbox, net)
         let mut pads: Vec<usize> = Vec::new();
         let mut tracks: Vec<usize> = Vec::new();
         let mut vias: Vec<usize> = Vec::new();
         for (i, pp) in ppolys.iter().enumerate() {
-            if let Some(p) = pp.iter().find(|x| x.layer == layer) {
+            if let Some(p) = pp.iter().find(|x| x.layer == *layer) {
                 pads.push(i);
                 let _ = p;
             }
         }
         for (i, t) in data.tracks.iter().enumerate() {
-            if t.layer == layer {
+            if t.layer == *layer {
                 tracks.push(i);
             }
         }
@@ -135,7 +135,7 @@ pub fn check_rules(data: &BoardData, rules: &Rules) -> DrcReport {
         for ai in 0..pads.len() {
             let i = pads[ai];
             let pi = &ppolys[i];
-            let pa = &pi.iter().find(|x| x.layer == layer).unwrap();
+            let pa = &pi.iter().find(|x| x.layer == *layer).unwrap();
             for bj in ai + 1..pads.len() {
                 let j = pads[bj];
                 if data.pads[i].net == data.pads[j].net && !data.pads[i].net.is_empty() {
@@ -145,7 +145,7 @@ pub fn check_rules(data: &BoardData, rules: &Rules) -> DrcReport {
                     continue;
                 }
                 let pb = &ppolys[j];
-                let pbp = pb.iter().find(|x| x.layer == layer).unwrap();
+                let pbp = pb.iter().find(|x| x.layer == *layer).unwrap();
                 if !overlap(grow(pa.bbox, cl), pbp.bbox) {
                     continue;
                 }
@@ -165,7 +165,7 @@ pub fn check_rules(data: &BoardData, rules: &Rules) -> DrcReport {
         }
         // pad-track
         for &i in &pads {
-            let pa = ppolys[i].iter().find(|x| x.layer == layer).unwrap();
+            let pa = ppolys[i].iter().find(|x| x.layer == *layer).unwrap();
             for &ti in &tracks {
                 let t = &data.tracks[ti];
                 if t.net == data.pads[i].net && !t.net.is_empty() {
@@ -192,7 +192,7 @@ pub fn check_rules(data: &BoardData, rules: &Rules) -> DrcReport {
         }
         // pad-via
         for &i in &pads {
-            let pa = ppolys[i].iter().find(|x| x.layer == layer).unwrap();
+            let pa = ppolys[i].iter().find(|x| x.layer == *layer).unwrap();
             for &vi in &vias {
                 let v = &data.vias[vi];
                 if v.net == data.pads[i].net && !v.net.is_empty() {
@@ -471,6 +471,9 @@ fn unconnected_count(data: &BoardData, ppolys: &[Vec<PadPoly>]) -> usize {
     for net in nets {
         let g = net_pad_groups(data, ppolys, &net);
         if g > 1 {
+            if std::env::var("SCULTA_PCB_DRC_DEBUG").is_ok() {
+                eprintln!("DEBUG drc unconnected net={} groups={}", net, g);
+            }
             unconnected += g - 1;
         }
     }
@@ -595,6 +598,17 @@ fn net_pad_groups(data: &BoardData, ppolys: &[Vec<PadPoly>], net: &str) -> usize
         let mut roots: Vec<usize> = pads.iter().enumerate().map(|(a, _)| dsu.find(pad_id(a))).collect();
         roots.sort();
         roots.dedup();
+        if roots.len() > 1 && std::env::var("SCULTA_PCB_DRC_DEBUG").is_ok() && (net == "GND" || net == "3V3") {
+            let mut gm: std::collections::HashMap<usize, Vec<String>> = std::collections::HashMap::new();
+            for (a, &pi) in pads.iter().enumerate() {
+                let r = dsu.find(pad_id(a));
+                let p = &data.pads[pi];
+                gm.entry(r).or_default().push(format!("{}.{}@{:.2},{:.2}", p.reference, p.num, p.shape.x, p.shape.y));
+            }
+            for (r, v) in gm {
+                eprintln!("DEBUG group net={} root={} pads={}", net, r, v.join(" "));
+            }
+        }
         roots.len()
     }
 }

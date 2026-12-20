@@ -44,6 +44,9 @@ pub enum Event {
     Board {
         width: Option<f64>,
         height: Option<f64>,
+        /// Copper layer count: 2 (default) or 4.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layers: Option<u32>,
     },
     Place {
         reference: String,
@@ -51,6 +54,9 @@ pub enum Event {
         y: f64,
         #[serde(default)]
         rot: f64,
+        /// Placement side: "top" (default) or "bottom".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<String>,
     },
     /// Copper pour (zone) for a net; layer defaults to "B.Cu" ("F.Cu", "both" allowed).
     Pour {
@@ -155,6 +161,9 @@ pub enum Event {
     },
     /// Marker: board file currently contains routed tracks.
     Routed,
+    /// Apply the native DRC-warning cleanup (silk/text/edge/isolated copper)
+    /// when the board is rebuilt from events.
+    DrcFix,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -170,7 +179,10 @@ pub struct State {
     pub parts: Vec<SpPart>,
     pub nets: Vec<(String, Vec<String>)>,
     pub board_size: Option<(f64, f64)>,
+    pub board_layers: u32,
     pub places: Vec<(String, f64, f64, f64)>,
+    /// References placed on the bottom side (B.Cu).
+    pub back_sides: Vec<String>,
     /// (net, layer) copper pours; layer is "B.Cu", "F.Cu" or "both".
     pub pours: Vec<(String, String)>,
     /// (page name, part refs) for named schematic pages; unlisted parts are on root.
@@ -179,11 +191,13 @@ pub struct State {
     /// replayed on top of the natively built board.
     pub board_ops: Vec<Event>,
     pub routed: bool,
+    /// Native DRC-warning cleanup enabled (silk/text/edge/isolated copper).
+    pub drc_fix: bool,
 }
 
 impl State {
     pub fn apply(&mut self, ev: &Event) {
-        if !matches!(ev, Event::Routed) {
+        if !matches!(ev, Event::Routed | Event::DrcFix) {
             self.routed = false;
         }
         match ev {
@@ -210,6 +224,7 @@ impl State {
             Event::PartRemove { reference } => {
                 self.parts.retain(|p| &p.reference != reference);
                 self.places.retain(|(r, ..)| r != reference);
+                self.back_sides.retain(|r| r != reference);
                 for (_, pins) in self.nets.iter_mut() {
                     pins.retain(|s| s.rsplit_once('.').map(|(r, _)| r) != Some(reference.as_str()));
                 }
@@ -229,19 +244,33 @@ impl State {
             Event::NetRemove { name } => {
                 self.nets.retain(|(n, _)| n != name);
             }
-            Event::Board { width, height } => {
+            Event::Board { width, height, layers } => {
                 self.board_size = match (width, height) {
                     (Some(w), Some(h)) => Some((*w, *h)),
                     _ => None,
                 };
+                self.board_layers = match layers {
+                    Some(n) if *n >= 2 && *n <= 32 => {
+                        if n % 2 == 0 { *n } else { *n + 1 }
+                    }
+                    _ => 2,
+                };
             }
-            Event::Place { reference, x, y, rot } => {
+            Event::Place { reference, x, y, rot, side } => {
                 if let Some(p) = self.places.iter_mut().find(|(r, ..)| r == reference) {
                     p.1 = *x;
                     p.2 = *y;
                     p.3 = *rot;
                 } else {
                     self.places.push((reference.clone(), *x, *y, *rot));
+                }
+                let back = matches!(side.as_deref(), Some("bottom") | Some("back"));
+                if back {
+                    if !self.back_sides.iter().any(|r| r == reference) {
+                        self.back_sides.push(reference.clone());
+                    }
+                } else {
+                    self.back_sides.retain(|r| r != reference);
                 }
             }
             Event::Pour { net, layer } => {
@@ -281,6 +310,9 @@ impl State {
             Event::Routed => {
                 self.routed = true;
             }
+            Event::DrcFix => {
+                self.drc_fix = true;
+            }
         }
     }
 
@@ -294,6 +326,14 @@ impl State {
 
     pub fn place_of(&self, r: &str) -> Option<(f64, f64, f64)> {
         self.places.iter().find(|(x, ..)| x == r).map(|(_, x, y, rot)| (*x, *y, *rot))
+    }
+
+    pub fn is_back(&self, r: &str) -> bool {
+        self.back_sides.iter().any(|x| x == r)
+    }
+
+    pub fn copper_layers(&self) -> usize {
+        self.board_layers.max(2) as usize
     }
 
     /// Resolve symbolic names to a concrete Design (symbols loaded from KiCad libs).
@@ -823,6 +863,7 @@ fn build_board_inner(
             lib: flib,
             fp: ffp,
             place: st.place_of(&p.reference),
+            back: st.is_back(&p.reference),
         });
     }
     let nets: Vec<kicad_pcb::NetSpec> = design
@@ -831,10 +872,87 @@ fn build_board_inner(
         .map(|n| kicad_pcb::NetSpec { name: n.name.clone(), pins: n.pins.clone() })
         .collect();
     let root = kicad_pcb::footprint_root();
-    let res = kicad_pcb::build_board(&parts, &nets, st.board_size, &root)?;
+    let res = kicad_pcb::build_board_layers(&parts, &nets, st.board_size, &root, st.copper_layers())?;
     let mut board = res.board;
     apply_board_ops(&mut board, &st.board_ops)?;
+    if st.drc_fix {
+        let _ = crate::drcfix::fix_board(&mut board);
+    }
     Ok((board, res.places, res.width, res.height))
+}
+
+/// Flattened board geometry for a design state (used by viewer event replay).
+/// Prefixes without a `board` event get a synthesized preview board with
+/// parts in a grid; after the board exists, parts without a `place` event yet
+/// are moved far off-board instead of triggering auto-placement. Either way
+/// an event prefix stays fast and shows parts appearing one by one.
+pub fn board_data(st: &State, lib: &SymLib) -> Result<crate::geom::BoardData, String> {
+    let mut preview = st.clone();
+    // Drop parts that are still missing a resolvable symbol/footprint in this
+    // prefix (e.g. an antenna placeholder later removed), and prune their pins.
+    let mut valid: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &preview.parts {
+        let one = State {
+            parts: vec![p.clone()],
+            ..State::default()
+        };
+        if let Ok(d) = one.design(lib) {
+            if let Some(dp) = d.parts.first() {
+                if resolve_footprint(dp).is_ok() {
+                    valid.insert(p.reference.clone());
+                }
+            }
+        }
+    }
+    preview.parts.retain(|p| valid.contains(&p.reference));
+    for (_, pins) in preview.nets.iter_mut() {
+        pins.retain(|item| item.rsplit_once('.').map(|(r, _)| valid.contains(r)).unwrap_or(false));
+    }
+    if preview.board_size.is_none() {
+        let n = preview.parts.len().max(1);
+        let cols = ((n as f64).sqrt().ceil() as usize).clamp(4, 10);
+        let rows = (n + cols - 1) / cols;
+        let step = 10.0;
+        let mut w = cols as f64 * step + 4.0;
+        let mut h = rows as f64 * step + 4.0;
+        let mut grid = 0usize;
+        for p in preview.parts.clone() {
+            if !preview.places.iter().any(|(r, ..)| r == &p.reference) {
+                let x = 2.0 + (grid % cols) as f64 * step + 3.0;
+                let y = 2.0 + (grid / cols) as f64 * step + 3.0;
+                preview.places.push((p.reference.clone(), x, y, 0.0));
+                w = w.max(x + 8.0);
+                h = h.max(y + 8.0);
+                grid += 1;
+            }
+        }
+        for (_, x, y, _) in &preview.places {
+            w = w.max(*x + 8.0);
+            h = h.max(*y + 8.0);
+        }
+        preview.board_size = Some((w.max(20.0), h.max(20.0)));
+    } else {
+        let mut hidden = 0usize;
+        for p in &preview.parts {
+            if !preview.places.iter().any(|(r, ..)| r == &p.reference) {
+                let x = 1000.0 + (hidden % 16) as f64 * 10.0;
+                let y = 1000.0 + (hidden / 16) as f64 * 10.0;
+                preview.places.push((p.reference.clone(), x, y, 0.0));
+                hidden += 1;
+            }
+        }
+    }
+    let (board, _places, _w, _h) = build_board_inner(&preview, lib)?;
+    Ok(crate::geom::extract(&board))
+}
+
+/// Build the board object from event state without applying the drc_fix
+/// marker. Used by `drc-fix --dir` so it can report the fixes it applies.
+pub fn build_board_unfixed(st: &State, lib: &SymLib) -> Result<kicad_pcb::Board, String> {
+    let mut s = st.clone();
+    s.drc_fix = false;
+    let (board, _places, _w, _h) = build_board_inner(&s, lib)?;
+    Ok(board)
 }
 
 /// Build out/board.kicad_pcb natively from the design state (Rust only; the
@@ -871,6 +989,7 @@ pub fn build_board_raw(st: &State, outdir: &Path) -> Result<BoardReport, String>
             lib: lib.to_string(),
             fp: name.to_string(),
             place: st.place_of(&p.reference),
+            back: st.is_back(&p.reference),
         });
     }
     let mut nets: Vec<kicad_pcb::NetSpec> = Vec::new();
@@ -884,7 +1003,7 @@ pub fn build_board_raw(st: &State, outdir: &Path) -> Result<BoardReport, String>
         nets.push(kicad_pcb::NetSpec { name: name.clone(), pins: out });
     }
     let root = kicad_pcb::footprint_root();
-    let res = kicad_pcb::build_board(&parts, &nets, st.board_size, &root)?;
+    let res = kicad_pcb::build_board_layers(&parts, &nets, st.board_size, &root, st.copper_layers())?;
     let mut board = res.board;
     apply_board_ops(&mut board, &st.board_ops)?;
     fs::create_dir_all(outdir).map_err(|e| e.to_string())?;
@@ -919,6 +1038,7 @@ pub fn autoplace_state(st: &State, lib: &SymLib, include_placed: bool) -> Result
             lib: flib,
             fp: ffp,
             place: if include_placed { None } else { st.place_of(&p.reference) },
+            back: st.is_back(&p.reference),
         });
     }
     let nets: Vec<kicad_pcb::NetSpec> = design
@@ -1106,7 +1226,11 @@ pub fn route_board_opts(board: &Path, outdir: &Path, pours: &[(String, String)],
     if clear_existing {
         brd.clear_tracks_vias();
     }
+    let outlines = crate::pour::add_zone_outlines(&mut brd, pours)?;
     let res = crate::autoroute::autoroute(&mut brd)?;
+    if outlines > 0 {
+        crate::pour::remove_zone_outlines(&mut brd);
+    }
     brd.save(board)?;
     let _ = outdir;
     if !pours.is_empty() {

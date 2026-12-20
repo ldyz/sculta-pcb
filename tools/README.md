@@ -45,7 +45,7 @@ python3 tools/place_dataset.py refresh data_64.jsonl --out data_64_f2.jsonl \
 
 ### 2) 小 GNN 训练/评估 `place_gnn.py`
 
-纯 numpy/scipy（无需 torch）的 2 层 GCN + mean/max 池化 + 板级标量 MLP，输出 `[unrouted, bad_logit, log_copper_cost, quality]`。支持 pointwise 与 pairwise/listwise quality loss。
+可配置深度（`--layers`，默认 2，可到 3/4…，可加 `--residual` 残差与 `--broadcast-global`）的 GCN + mean/max 池化 + 板级标量 MLP，输出 `[unrouted, bad_logit, log_copper_cost, quality]`。支持 pointwise 与 pairwise/listwise quality loss；`--backend auto|numpy|torch`（numpy 无需 torch；torch 可跑 CUDA 或 CPU，`--device auto|cpu|cuda`）。
 
 ```bash
 python3 tools/place_gnn.py data/place_dataset_v1_64_f2.jsonl \
@@ -70,7 +70,7 @@ python3 tools/place_gnn.py data/place_dataset_v1_64_f2.jsonl \
 
 - Rust 侧需重新编译安装带新特征的二进制：`cargo build --release --offline` 后以 `.new` + `mv` 安装到 `~/bin/sculta-pcb`。
 - 数据集生成默认在 `/tmp/sculta_place_dataset*`，保留 `cand.spipe` 供 `relabel/refresh` 复用。
-- 当前 GNN 只是在离线候选池上验证价值，尚未接入默认自动布局流程。
+- 当前 GNN 已接入默认自动布局流程（`src/autoplace.rs` 在 RS 候选 + polish final 上重排 + 门控局部搜索），运行时由纯 Rust `src/gnn.rs` 原生推理，不需要 Python（见 Stage 4/5）。
 
 ## Stage 1b：可部署模型 + 真实 433 板验证
 
@@ -169,11 +169,46 @@ python3 tools/place_gnn.py data/place_dataset_syn_plus_kicad.jsonl \
   --save-model data/place_gnn_pairwise_r4.npz --full-seeds 8
 ```
 
-### 自动布线 GNN 辅助原型（2026-12-18）
+## Stage 4：加深 GNN + Rust 原生推理 + 接入自动布局（2026-12-19）
 
-- `src/autoroute.rs` 新增 `SCULTA_PCB_ROUTE_LOG` / `SCULTA_PCB_ROUTE_TAG`：记录每次 `route_attempt`（order/failed/blockers/ops/seconds）及最终 summary。
-- 脚本：
-  - `tools/route_collect.py`：在真实板 bad 候选布局上运行布线并采日志（`data/route_logs_real.jsonl`，372 布局 / 2764 有效尝试行）。
-  - `tools/route_gnn.py`：网级 GCN（网络几何/拥塞/共享器件+bbox 重叠图，pairwise failed-vs-routed 损失）；`train` / `rank` / `eval` / `stats` 子命令，模型 `data/route_gnn.pt`，按 repo 划分 `data/route_splits.json`。
-  - `tools/route_eval.py`：用 `SCULTA_PCB_ROUTE_PRIORITY` 对比 default / GNN priority / 启发式 / 随机顺序，支持真实板与 433 候选池。
-- 结果：held-out pair acc GNN 0.622(val)/0.568(test) vs HPWL 基线 0.577/0.555；但真实路由测试中模型 priority 未能超过默认（默认 o1 短优先+chain/neighborhood 已很强，失败分数高的网络多为长网络，提前布线反而占通道），433 final 256 attempts 各模式均 unr=1。详见 `tools/ROUTE_GNN_RESULTS.md`。
+### 模型与训练
+
+- `place_gnn.py` 的 `TinyGCN` / `TorchGCN` 泛化为可配置层数 `--layers N`（默认 2，>=2）、`--residual`（第 2 层起残差连接）、`--broadcast-global`；权重导出为 `g{l}_W / g{l}_b` + `Wh/bh/Wo/bo`（同时支持旧 2 层 `W1..W4` 权重加载）。新增 `--backend auto|numpy|torch`：`--device cpu` 默认用 PyTorch CPU 线程（比 numpy 快很多），无 torch 时回退 numpy；`--device cuda` 仍用 GPU。
+- 训练数据 `data/place_dataset_syn_kicad_r4.jsonl`（204 板 / 2754 行）；CV 配置 `--folds 5 --epochs 240 --hidden 64 --head 24 --lr 0.004 --seeds 8 --loss pairwise --q-weight 0.5 --split-seed 12345 --group-by repo`：
+
+| 架构 | all clean_pick/exact/regret | real (162 板) | real_old (100) | real_r4 (62) | syn (40) | base pool (40) |
+|---|---|---|---|---|---|---|
+| L2 base（Stage 3） | .925/.851/.043 | .951/.858/.029 | .959/.820/.028 | .939/.919/.030 | .842/.825/.097 | — |
+| L3 无残差 | .932/.861/.042 | .959/.870/.030 | .959/.840/.032 | .959/.919/.028 | .842/.825/.084 | .838/.800/.065 |
+| L3 + residual | .919/.856/.046 | — | — | — | — | .811/.800/.059 |
+| **L4 + residual** | **.932/.866/.043** | **.959/.877/.026** | **.959/.840/.024** | **.959/.935/.029** | .842/.825/.104 | **.865/.825/.068** |
+| heuristic | .888/.812/.086 | .919/.821/.075 | .905/.780/.081 | .939/.887/.066 | .789/.775/.130 | .811/.775/.108 |
+
+  - 选定 **4 层 + residual**：真实板 exact/regret、base 池 clean_pick（接入自动布局时实际使用的 RS+final 池）都最好；4 层以上收益不明确且更贵。
+  - 最终可部署集成：全量 2754 行、8 seeds、`--layers 4 --residual`，保存为**未压缩** `data/place_gnn.npz`（1.2 MB，Rust 原生读取）；嵌入二进制 `include_bytes!("../data/place_gnn.npz")`。
+  - 预测文件：`data/place_syn_kicad_r4_l3_preds.jsonl`、`data/place_syn_kicad_r4_l4r_preds.jsonl`。
+
+### Rust 原生推理（零依赖）
+
+- `src/gnn.rs`：不引入任何 crate（仅 std + serde_json），自带 ZIP central-directory、stored/DEFLATE（fixed+dynamic Huffman）解压、`.npy` 解析（f8/f4/i8/i4/b1/u1/i1/U）、特征计算（节点 28 + 标量 28 + 邻接，完全对齐 Python `build_node_features/build_adjacency/build_scalar_features`）、任意层 GCN（残差/全局广播/ensemble 平均）。兼容旧 `W1..W4` 与新 `g{l}_W` 两种 npz schema。
+- CLI：`sculta-pcb place-gnn <model.npz|default> <candidates.jsonl> [--out FILE] [--top N]`；`sculta-pcb info` 显示已加载模型与来源（如 `embedded (4 layers, hidden 64, head 24, ensemble 8x, residual=true)`）。
+- 模型查找顺序：`SCULTA_PCB_PLACE_GNN`（路径；`0/off/none` 禁用）→ 可执行文件旁 `libs/place_gnn.npz`/`place_gnn.npz`/`../share/sculta-pcb/place_gnn.npz` → `~/.local/share/sculta-pcb/place_gnn.npz` → `./data/place_gnn.npz` → `./place_gnn.npz` → 内嵌模型。
+- 数值一致性（Rust vs `place_rank.py`，新 4 层模型，433 的 33 候选）：排序完全一致；最大绝对差 quality `7.1e-7`、p_bad `5.9e-9`、unrouted `1.3e-6`、cost_log `6.5e-7`；旧 2 层模型同样 ~1e-6。
+- 速度（原生 CPU，含进程启动与 JSON 解析）：33 候选 **0.11 s**；2754 行整个数据集 **4.8 s**（4 层 8× ensemble）→ 自动布局每板 13 个候选打分是毫秒级，**不需要 GPU**：本机 Intel UHD 630 没有安装 OpenCL/oneAPI/Level Zero 计算运行时（仅 Vulkan ICD，离线 cargo 也无 Vulkan crate），而 CPU 已足够快；训练用 RTX 3060 CUDA（训练期间暂停 `strata-qwen4-uncensored.service` 释放显存，完成后已恢复）。
+
+### 接入 `auto_place`
+
+- `src/autoplace.rs`：收集 RS restarts + coordinate-sweep 的 final 候选，逐候选构造与训练一致的 graph/feature 行，用内嵌 GNN 打分（`pred_quality` 最小者胜出，替换 heuristic best）；`SCULTA_PCB_PLACE_GNN=off` 可回退纯启发式；`SCULTA_PCB_AP_DEBUG=1` 打印 `AP_GNN <tag> q=... p_bad=... unr=... cost=...` 和 `AP_GNN selected <tag>`。
+- 端到端：`blinker555`、`regulator7805`、433 模板（`data/board433_template.spipe`）均 `ROUTE: CLEAN`、DRC errors=0/warnings=0/unconnected=0。
+- 已知局限：433 零样本仍选 final（rs9 从 L2 第 15 升到第 5，仍未选中唯一 CLEAN 候选）。
+- 布线 GNN（`route_collect.py` / `route_gnn.py` / `route_eval.py` / `SCULTA_PCB_ROUTE_LOG` / `SCULTA_PCB_ROUTE_PRIORITY`）已完全移除：负结果，且明确不再用 GNN 辅助布线。
+
+## Stage 5：特征/关系图 v2、数据扩展与 GNN 局部搜索（2026-12-19）
+
+- 特征 v2：节点 46 维 / 标量 41 维（2mm 外网焊盘、`min_pad_gap`、节点拥塞/逃逸环/网络路径拥塞、fanout/密度/拥塞分位等）；`place_gnn.py`、`place_rank.py`、`src/autoplace.rs`、`src/gnn.rs` 同步镜像；npz 保存特征名，按名字映射列，旧 v1 模型兼容。
+- 多关系图 `--relations 3`（同网 clique / <1mm / 1–2mm 三通道，`g{l}_W{r}`）；Rust 原生推理支持 `n_rel=1|3`。实测单通道合并图重排更好（clean_pick .919 vs .892），3 关系图成本回归略好（cost MAE .513 vs .556）；部署选 rel=1。
+- 工具：`tools/refresh_features.py`（复用 `cand.spipe` 仅刷新特征，保留标签）；新增数据 `data/place_dataset_v2_all.jsonl`（2863 行 / 231 板 = 合成 40 板 + 真实 191 板；v3 4 板 + v3b 24 板新增）。
+- `place_gnn.py` 新增 `--attempt-weight`（按 label_attempts 可靠性加权，默认关）；严格分组 `--group-by owner` 与 `repo` 均支持。
+- 最终模型 `data/place_gnn.npz`（L4 residual h64 8-seed，全量 2863 行；旧模型备份 `data/place_gnn_v1.npz`）。CV（repo）：bad AUC .847、unrouted MAE 3.439、model_q clean_pick .919 / exact .847 / cost_regret .038（启发式 .903/.825/.086；真实板 .946 vs .932）。
+- 自动布局局部搜索：beam generate-and-rank，环境变量 `SCULTA_PCB_AP_GNN_SEARCH/ROUNDS/MUTS/BEAM`；新增启发式一致性门控 `SCULTA_PCB_AP_GNN_HEUR_GATE`（默认开；只接受 GNN q 与真实启发式代价同时改善的变异）。6 板 held-out 端到端：无门控 5/6 铜成本升高且 1 板 CLEAN→4 DRC；门控后 1 板铜成本 -2.0%、5 板持平、0 板退化。
+- Rust/Python 预测一致性：quality 最大差 8.4e-7；`cargo test --release` 10 passed。详见 `tools/PLACE_GNN_RESULTS.md` Stage 5。

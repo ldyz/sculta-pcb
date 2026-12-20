@@ -16,8 +16,101 @@ use crate::util::{self, uuid4};
 
 const HEADER: &str = include_str!("board_header.txt");
 
+/// Ordered copper layer names for `n` copper layers (2..=32, even).
+pub fn copper_layer_names(n: usize) -> Vec<String> {
+    let n = if n < 2 { 2 } else if n % 2 == 1 { n + 1 } else { n };
+    let mut out = Vec::with_capacity(n);
+    out.push("F.Cu".to_string());
+    for i in 1..n - 1 {
+        out.push(format!("In{}.Cu", i));
+    }
+    out.push("B.Cu".to_string());
+    out
+}
+
+/// Board header text for the requested copper layer count.
+fn header_text(n: usize) -> String {
+    let n = if n < 2 { 2 } else if n % 2 == 1 { n + 1 } else { n };
+    if n == 2 {
+        return HEADER.to_string();
+    }
+    let mut h = HEADER.to_string();
+    let mut cu_lines = String::new();
+    cu_lines.push_str("\t\t(0 \"F.Cu\" signal)\n");
+    for i in 1..n - 1 {
+        cu_lines.push_str(&format!("\t\t({} \"In{}.Cu\" signal)\n", 2 * (i + 1), i));
+    }
+    cu_lines.push_str("\t\t(2 \"B.Cu\" signal)");
+    h = h.replace(
+        "\t\t(0 \"F.Cu\" signal)\n\t\t(2 \"B.Cu\" signal)",
+        &cu_lines,
+    );
+    // Stackup: total thickness 1.6 mm, 0.035 mm copper, remaining dielectric
+    // split in 0.01 mm steps across n-1 layers (sums exactly to 1.6).
+    let die_total_cents = ((1.6 - 0.035 * n as f64) * 100.0).round() as i64;
+    let nd = n - 1;
+    let mut th_cents: Vec<i64> = vec![die_total_cents / nd as i64; nd];
+    let mut rem = die_total_cents - th_cents[0] * nd as i64;
+    let mut k = nd / 2;
+    while rem != 0 {
+        if rem > 0 {
+            th_cents[k % nd] += 1;
+            rem -= 1;
+        } else {
+            th_cents[k % nd] -= 1;
+            rem += 1;
+        }
+        k += 1;
+    }
+    let mut st = String::from("\t\t(stackup\n");
+    st.push_str("\t\t\t(layer \"F.SilkS\" (type \"Top Silk Screen\"))\n");
+    st.push_str("\t\t\t(layer \"F.Paste\" (type \"Top Solder Paste\"))\n");
+    st.push_str("\t\t\t(layer \"F.Mask\" (type \"Top Solder Mask\") (thickness 0.01))\n");
+    for i in 0..n {
+        let name = if i == 0 { "F.Cu".to_string() } else if i == n - 1 { "B.Cu".to_string() } else { format!("In{}.Cu", i) };
+        st.push_str(&format!("\t\t\t(layer \"{}\" (type \"copper\") (thickness 0.035))\n", name));
+        if i < n - 1 {
+            let ty = if i % 2 == 0 { "prepreg" } else { "core" };
+            st.push_str(&format!(
+                "\t\t\t(layer \"dielectric {}\" (type \"{}\") (thickness {:.2}) (material \"FR4\") (epsilon_r 4.5) (loss_tangent 0.02))\n",
+                i + 1, ty, th_cents[i] as f64 / 100.0
+            ));
+        }
+    }
+    st.push_str("\t\t\t(layer \"B.Mask\" (type \"Bottom Solder Mask\") (thickness 0.01))\n");
+    st.push_str("\t\t\t(layer \"B.Paste\" (type \"Bottom Solder Paste\"))\n");
+    st.push_str("\t\t\t(layer \"B.SilkS\" (type \"Bottom Silk Screen\"))\n");
+    st.push_str("\t\t\t(copper_finish \"ENIG\")\n");
+    st.push_str("\t\t\t(dielectric_constraints no)\n");
+    st.push_str("\t\t)\n");
+    h = h.replace("\t\t(tenting front back)\n", &format!("\t\t(tenting front back)\n{}", st));
+    h
+}
+
 pub struct Board {
     pub root: Sexp,
+}
+
+impl Board {
+    /// Copper layer names in stack order as declared by the file's `(layers ...)`.
+    pub fn copper_layers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(layers) = self.root.get("layers") {
+            for it in layers.as_list().unwrap_or(&[]).iter().skip(1) {
+                if let Some(l) = it.as_list() {
+                    if let Some(name) = l.get(1).and_then(|x| x.as_str()) {
+                        if name.ends_with(".Cu") {
+                            out.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if out.len() < 2 {
+            out = vec!["F.Cu".into(), "B.Cu".into()];
+        }
+        out
+    }
 }
 
 // ------------------------------------------------------------ small helpers
@@ -73,6 +166,73 @@ fn set_at(node: &mut Sexp, x: f64, y: f64, rot: f64, always_rot: bool) {
     }
 }
 
+/// Mirror local footprint geometry for bottom-side placement: negate every
+/// child point's y coordinate (pads, graphics, text anchors, polygons) and
+/// negate child item angles, exactly like KiCad writes a flipped footprint.
+fn mirror_item_local(node: &mut Sexp) {
+    let Some(l) = node.as_list_mut() else { return };
+    let head = l.first().and_then(|x| x.as_atom()).map(|s| s.to_string());
+    match head.as_deref() {
+        // 3D model offsets/rotations are kept as authored; KiCad handles the
+        // bottom-side mirror when rendering the model.
+        Some("model") | Some("offset") | Some("xyz") => return,
+        Some("at") | Some("start") | Some("end") | Some("mid") | Some("center") | Some("xy") => {
+            if l.len() >= 3 {
+                if let Some(y) = l[2].as_f64() {
+                    l[2] = nf(-y);
+                }
+            }
+        }
+        _ => {}
+    }
+    for x in l.iter_mut().skip(1) {
+        mirror_item_local(x);
+    }
+}
+
+/// Negate the angle of a footprint child text/pad/dimension `(at x y a)`.
+/// Combined with the subsequent placement rotation this yields KiCad's
+/// bottom-side convention `(placement_angle - local_angle)`.
+fn mirror_child_angle(it: &mut Sexp) {
+    let Some(l) = it.as_list_mut() else { return };
+    let head = l.first().and_then(|x| x.as_atom()).unwrap_or("");
+    if !matches!(head, "pad" | "property" | "fp_text" | "dimension") {
+        return;
+    }
+    if let Some(at) = l.iter_mut().skip(1).find(|x| x.head() == Some("at")) {
+        if let Some(a) = at.as_list_mut() {
+            if a.len() >= 4 {
+                if let Some(ang) = a[3].as_f64() {
+                    a[3] = nf(norm_360(-ang));
+                }
+            }
+        }
+    }
+}
+
+/// KiCad normalizes bottom-side text/property angles to [0, 180); pads keep
+/// the full [0, 360) range.
+fn normalize_back_text_angles(fp: &mut Sexp) {
+    let Some(v) = fp.as_list_mut() else { return };
+    for it in v.iter_mut().skip(1) {
+        let h = it.head().unwrap_or("");
+        if !matches!(h, "property" | "fp_text" | "dimension") {
+            continue;
+        }
+        if let Some(at) = it.get_mut("at") {
+            if let Some(l) = at.as_list_mut() {
+                if l.len() >= 4 {
+                    if let Some(a) = l[3].as_f64() {
+                        let n = norm_360(a);
+                        let a2 = if n >= 180.0 { n - 180.0 } else { n };
+                        l[3] = nf(a2);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Add `rot` to the angle of every child `(at x y [a])` (pads, properties,
 /// fp_text) — what pcbnew writes when a footprint is placed rotated.
 fn rotate_child_angles(fp: &mut Sexp, rot: f64) {
@@ -109,6 +269,58 @@ fn ensure_uuid(node: &mut Sexp) {
 
 /// Recursively add uuids to footprint children that lack one (pads, property,
 /// fp_* graphics).
+/// For any text item (`property` / `fp_text`) on a bottom layer, add
+/// `(justify mirror)` to its effects so KiCad treats it as mirrored on the
+/// back side (flipping the footprint only swaps layer names).
+fn ensure_mirror(node: &mut Sexp) {
+    if matches!(node.head(), Some("property") | Some("fp_text")) {
+        let on_back = node
+            .get("layer")
+            .and_then(|l| l.as_list())
+            .and_then(|l| l.get(1))
+            .and_then(|s| s.as_str())
+            .map(|s| s.starts_with("B."))
+            .unwrap_or(false);
+        if on_back {
+            let has_eff = node.get("effects").is_some();
+            if has_eff {
+                let already = node
+                    .get("effects")
+                    .and_then(|e| e.get("justify"))
+                    .and_then(|j| j.as_list())
+                    .map(|l| l.iter().skip(1).any(|x| x.as_atom() == Some("mirror")))
+                    .unwrap_or(false);
+                if !already {
+                    if let Some(eff) = node.get_mut("effects") {
+                        match eff.get_mut("justify") {
+                            Some(j) => {
+                                if let Some(l) = j.as_list_mut() {
+                                    l.push(atom("mirror"));
+                                }
+                            }
+                            None => {
+                                if let Some(l) = eff.as_list_mut() {
+                                    l.push(Sexp::call("justify", vec![atom("mirror")]));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(l) = node.as_list_mut() {
+                l.push(Sexp::call(
+                    "effects",
+                    vec![Sexp::call("justify", vec![atom("mirror")])],
+                ));
+            }
+        }
+    }
+    if let Some(v) = node.as_list_mut() {
+        for x in v.iter_mut().skip(1) {
+            ensure_mirror(x);
+        }
+    }
+}
+
 fn ensure_child_uuids(fp: &mut Sexp) {
     let Some(v) = fp.as_list_mut() else { return };
     for it in v.iter_mut().skip(1) {
@@ -866,6 +1078,8 @@ pub struct PartSpec {
     pub lib: String,
     pub fp: String,
     pub place: Option<(f64, f64, f64)>,
+    /// Place footprint on the bottom side (B.Cu) instead of top.
+    pub back: bool,
 }
 
 pub struct NetSpec {
@@ -1047,6 +1261,7 @@ fn prepare_footprint(
     y: f64,
     rot: f64,
     pin_net: &HashMap<(String, String), (i32, String)>,
+    back: bool,
 ) -> Result<Sexp, String> {
     let items = fp.as_list_mut().ok_or("bad footprint sexpr")?;
     if items.len() < 2 {
@@ -1075,6 +1290,57 @@ fn prepare_footprint(
             } else if key.eq_ignore_ascii_case("value") && l.len() > 2 {
                 l[2] = string(value);
             }
+        }
+    }
+
+    // bottom-side placement: mirror footprint to B.Cu by swapping layer names
+    // (local coordinates stay unchanged; KiCad mirrors the footprint when on B.Cu)
+    if back {
+        fn swap_layer_name(n: &str) -> String {
+            match n {
+                "F.Cu" => "B.Cu".into(),
+                "B.Cu" => "F.Cu".into(),
+                "F.Paste" => "B.Paste".into(),
+                "B.Paste" => "F.Paste".into(),
+                "F.Mask" => "B.Mask".into(),
+                "B.Mask" => "F.Mask".into(),
+                "F.SilkS" => "B.SilkS".into(),
+                "B.SilkS" => "F.SilkS".into(),
+                "F.Fab" => "B.Fab".into(),
+                "B.Fab" => "F.Fab".into(),
+                "F.CrtYd" => "B.CrtYd".into(),
+                "B.CrtYd" => "F.CrtYd".into(),
+                "F.Adhes" => "B.Adhes".into(),
+                "B.Adhes" => "F.Adhes".into(),
+                other => other.to_string(),
+            }
+        }
+        fn swap_layers(node: &mut Sexp) {
+            if let Some(v) = node.as_list_mut() {
+                if matches!(v.first().and_then(|x| x.as_str()), Some("layer") | Some("layers")) {
+                    for x in v.iter_mut().skip(1) {
+                        if let Some(n) = x.as_str() {
+                            let s = swap_layer_name(n);
+                            if s != n {
+                                *x = string(s);
+                            }
+                        }
+                    }
+                }
+                for x in v.iter_mut().skip(1) {
+                    swap_layers(x);
+                }
+            }
+        }
+        // force top-level footprint layer first even if absent
+        if !items.iter().any(|x| x.head() == Some("layer")) {
+            items.insert(1, Sexp::call("layer", vec![string("F.Cu")]));
+        }
+        for it in items.iter_mut().skip(1) {
+            swap_layers(it);
+            mirror_item_local(it);
+            mirror_child_angle(it);
+            ensure_mirror(it);
         }
     }
 
@@ -1110,6 +1376,9 @@ fn prepare_footprint(
         }
     }
     rotate_child_angles(&mut fp, rot_s);
+    if back {
+        normalize_back_text_angles(&mut fp);
+    }
     ensure_child_uuids(&mut fp);
     Ok(fp)
 }
@@ -1178,12 +1447,23 @@ pub fn autoplace(
         .collect())
 }
 
-/// Build a complete `.kicad_pcb` from parts + nets (pure Rust, no pcbnew).
+/// Build a complete 2-layer `.kicad_pcb` from parts + nets (pure Rust, no pcbnew).
 pub fn build_board(
     parts: &[PartSpec],
     nets: &[NetSpec],
     board_size: Option<(f64, f64)>,
     fp_root: &Path,
+) -> Result<BuildResult, String> {
+    build_board_layers(parts, nets, board_size, fp_root, 2)
+}
+
+/// Build a complete `.kicad_pcb` with `copper_layers` copper layers (2..=32, even).
+pub fn build_board_layers(
+    parts: &[PartSpec],
+    nets: &[NetSpec],
+    board_size: Option<(f64, f64)>,
+    fp_root: &Path,
+    copper_layers: usize,
 ) -> Result<BuildResult, String> {
     let mut pin_net: HashMap<(String, String), (i32, String)> = HashMap::new();
     for (i, n) in nets.iter().enumerate() {
@@ -1248,7 +1528,7 @@ pub fn build_board(
     };
 
     // assemble
-    let header = sexpr::parse(&format!("{}\n)", HEADER))?;
+    let header = sexpr::parse(&format!("{}\n)", header_text(copper_layers)))?;
     let mut board = Board { root: header };
     board.set_net_table(&net_names);
 
@@ -1264,6 +1544,7 @@ pub fn build_board(
             y,
             rot,
             &pin_net,
+            p.back,
         )?;
         board.add_item(fp);
     }

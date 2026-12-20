@@ -19,18 +19,25 @@ import numpy as np
 import place_gnn as pg
 
 
-def featurize(rows):
+def featurize(rows, n_rel=1, node_idx=None, scalar_idx=None):
     max_n = max(len(r["nodes"]) for r in rows)
-    nf = len(pg.NODE_NAMES)
+    Xlist = [pg.build_node_features(r) for r in rows]
+    if node_idx is not None:
+        Xlist = [x[:, node_idx] for x in Xlist]
+    nf = Xlist[0].shape[1]
     X = np.zeros((len(rows), max_n, nf), dtype=np.float64)
     mask = np.zeros((len(rows), max_n), dtype=np.float64)
-    for i, r in enumerate(rows):
-        xi = pg.build_node_features(r)
+    for i, xi in enumerate(Xlist):
         n = xi.shape[0]
         X[i, :n] = xi
         mask[i, :n] = 1.0
-    A = np.stack([pg.build_adjacency(r, max_n) for r in rows]).astype(np.float64)
+    A = np.stack([pg.build_adjacency(r, max_n, relations=n_rel) for r in rows])
+    if A.ndim == 3:
+        A = A[:, None, :, :]
+    A = A.astype(np.float64)
     S = np.stack([pg.build_scalar_features(r) for r in rows]).astype(np.float64)
+    if scalar_idx is not None:
+        S = S[:, scalar_idx]
     return X, A, mask, S
 
 
@@ -44,17 +51,9 @@ def main():
     args = ap.parse_args()
 
     z = np.load(args.model, allow_pickle=False)
-    node_names = [str(x) for x in z["node_names"]]
-    scalar_names = [str(x) for x in z["scalar_names"]]
-    if node_names != pg.NODE_NAMES:
-        raise SystemExit(f"node feature mismatch: model={node_names} code={pg.NODE_NAMES}")
-    if scalar_names != pg.SCALAR_NAMES:
-        raise SystemExit(f"scalar feature mismatch: model={scalar_names} code={pg.SCALAR_NAMES}")
-    hidden = int(z["hidden"])
-    head = int(z["head"])
-    n_models = int(z["n_models"])
-    broadcast_global = bool(z["broadcast_global"]) if "broadcast_global" in z.files else False
-    nmu, nsd, smu, ssd = z["nmu"], z["nsd"], z["smu"], z["ssd"]
+    models, mi = pg.load_ensemble_npz(z)
+    hidden, head, n_models = mi["hidden"], mi["head"], mi["n_models"]
+    nmu, nsd, smu, ssd = mi["nmu"], mi["nsd"], mi["smu"], mi["ssd"]
 
     rows = []
     for line in open(args.data):
@@ -67,7 +66,9 @@ def main():
         rows.append(r)
     if not rows:
         raise SystemExit("no usable candidate rows with graph/features")
-    X, A, mask, Sraw = featurize(rows)
+    X, A, mask, Sraw = featurize(rows, n_rel=mi["n_rel"],
+                                 node_idx=np.asarray(mi["node_idx"]) if mi["node_idx"] != list(range(len(pg.NODE_NAMES))) else None,
+                                 scalar_idx=np.asarray(mi["scalar_idx"]) if mi["scalar_idx"] != list(range(len(pg.SCALAR_NAMES))) else None)
     Xn = (X - nmu[None, None, :]) / nsd[None, None, :] * mask[:, :, None]
     Sn = (Sraw - smu[None, :]) / ssd[None, :]
     if args.clip > 0:
@@ -75,11 +76,7 @@ def main():
         Sn = np.clip(Sn, -args.clip, args.clip)
 
     outs = []
-    for s in range(n_models):
-        m = pg.TinyGCN(len(node_names), len(scalar_names), hidden, head, seed=0,
-                       broadcast_global=broadcast_global)
-        for p in m.params:
-            setattr(m, p, np.asarray(z[f"m{s}_{p}"], dtype=np.float64))
+    for m in models:
         out, _ = m.forward(Xn, A, mask, Sn)
         outs.append(out)
     P = np.mean(outs, axis=0)

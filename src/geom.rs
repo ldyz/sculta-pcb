@@ -278,6 +278,7 @@ pub struct BoardData {
     pub models: Vec<ModelRef>,
     pub net_names: Vec<String>,
     pub thickness: f64,
+    pub copper_layers: Vec<String>,
 }
 
 fn layer_str(node: &Sexp) -> String {
@@ -330,6 +331,7 @@ fn parse_xyz(node: &Sexp, key: &str) -> Option<(f64, f64, f64)> {
 pub fn extract(board: &Board) -> BoardData {
     let mut data = BoardData::default();
     data.net_names = board.nets().into_iter().map(|(_, n)| n).collect();
+    data.copper_layers = board.copper_layers();
     data.thickness = board
         .items()
         .iter()
@@ -342,6 +344,7 @@ pub fn extract(board: &Board) -> BoardData {
     let edge = extract_outline(board);
     data.outline = Some(edge);
 
+    let copper_layers = data.copper_layers.clone();
     let code_to_name = |code: i32| -> String { board.net_name(code) };
 
     for it in board.items() {
@@ -398,10 +401,8 @@ pub fn extract(board: &Board) -> BoardData {
                     let mut shape = Shape { kind, x: fx + rx, y: fy + ry, w, h, angle: -pang, rratio };
                     // Rotated pads on a rotated footprint: pad angle in board file
                     // already includes the footprint rotation.
-                    if side_back {
-                        // On the back side KiCad mirrors footprint-local X.
-                        shape.x = fx - rx;
-                    }
+                    // KiCad bottom footprints keep local coordinates unchanged in
+                    // the file; the footprint rotation/layer determines placement.
                     let mut copper: Vec<String> = Vec::new();
                     let mut mask: Vec<String> = Vec::new();
                     let mut paste: Vec<String> = Vec::new();
@@ -411,10 +412,13 @@ pub fn extract(board: &Board) -> BoardData {
                                 let s = x.as_str().unwrap_or("");
                                 match s {
                                     "*.Cu" => {
-                                        copper.push("F.Cu".to_string());
-                                        copper.push("B.Cu".to_string());
+                                        for cl in &copper_layers {
+                                            copper.push(cl.clone());
+                                        }
                                     }
-                                    "F.Cu" | "B.Cu" => copper.push(s.to_string()),
+                                    _ if s.ends_with(".Cu") => {
+                                        copper.push(s.to_string())
+                                    }
                                     "*.Mask" => {
                                         mask.push("F.Mask".to_string());
                                         mask.push("B.Mask".to_string());
@@ -694,13 +698,9 @@ fn extract_outline(board: &Board) -> Outline {
     }
 }
 
-fn xf(x: f64, y: f64, fx: f64, fy: f64, frot: f64, back: bool) -> (f64, f64) {
+fn xf(x: f64, y: f64, fx: f64, fy: f64, frot: f64, _back: bool) -> (f64, f64) {
     let (rx, ry) = rot2(x, y, -frot);
-    if back {
-        (fx - rx, fy + ry)
-    } else {
-        (fx + rx, fy + ry)
-    }
+    (fx + rx, fy + ry)
 }
 
 fn gr_graphic(it: &Sexp, owner: &str, fx: f64, fy: f64, frot: f64, back: bool) -> Option<Graphic> {

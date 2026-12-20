@@ -335,6 +335,74 @@ impl<'a> Builder<'a> {
         self.scene.rects.push((x1, y1, x2, y2));
     }
 
+    /// Attach a short stub + power symbol / net label (or NC mark) to every pin of a placed part.
+    /// Only valid for rot = 0 placements (outward vector is taken from the symbol pin angle).
+    fn auto_pin(&mut self, reference: &str, num: &str) -> Result<(), String> {
+        let (ox, oy, rot, lib_id) = self
+            .placed
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| format!("part {} not placed", reference))?;
+        let sym = self
+            .cache
+            .get(&lib_id)
+            .cloned()
+            .or_else(|| self.lib.get(&lib_id).ok())
+            .ok_or_else(|| format!("symbol {} missing", lib_id))?;
+        let pin = sym
+            .pins
+            .iter()
+            .find(|p| p.num == num)
+            .cloned()
+            .ok_or_else(|| format!("symbol {} has no pin {}", lib_id, num))?;
+        let conn = xf(pin.x, pin.y, rot, ox, oy);
+        let out = crate::layout::pin_outward(&pin);
+        let end = (conn.0 + out.0 * 2.54, conn.1 + out.1 * 2.54);
+        match self.design.net_of_pin(reference, num).map(|n| n.name.clone()) {
+            None => self.scene.ncs.push((r4(conn.0), r4(conn.1))),
+            Some(net) => {
+                self.wire(conn.0, conn.1, end.0, end.1);
+                if let Some(plib) = power_lib_id(&net) {
+                    if self.lib.get(plib).is_ok() {
+                        let prot = power_rot(plib, out);
+                        self.pwr(&net, end.0, end.1, prot)?;
+                        return Ok(());
+                    }
+                }
+                let lrot = if out.0 < -0.5 {
+                    180
+                } else if out.0 > 0.5 {
+                    0
+                } else if out.1 > 0.5 {
+                    270
+                } else {
+                    90
+                };
+                self.lbl(&net, end.0, end.1, lrot);
+            }
+        }
+        Ok(())
+    }
+
+    fn auto_pins(&mut self, reference: &str) -> Result<(), String> {
+        let (_, _, _, lib_id) = self
+            .placed
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| format!("part {} not placed", reference))?;
+        let sym = self
+            .cache
+            .get(&lib_id)
+            .cloned()
+            .or_else(|| self.lib.get(&lib_id).ok())
+            .ok_or_else(|| format!("symbol {} missing", lib_id))?;
+        let nums: Vec<String> = sym.pins.iter().map(|p| p.num.clone()).collect();
+        for n in nums {
+            self.auto_pin(reference, &n)?;
+        }
+        Ok(())
+    }
+
     /// Split wires at every pin connection / label / wire endpoint, then derive junctions.
     fn finish(&mut self) {
         // gather all pin connection points (instances transformed)
@@ -692,7 +760,7 @@ fn layout_433(b: &mut Builder) -> Result<(), String> {
     b.place("L7", 500.38, 220.98, 0, (502.92, 219.71, 0, l), (502.92, 222.25, 0, l), true)?;
     b.pwr("GND", 500.38, 224.79, 0)?;
     b.place("ANT1", 535.94, 210.0, 180, (535.94, 203.2, 0, c), (535.94, 216.0, 0, c), false)?;
-    b.text("ANT1: 17.3 cm (lambda/4) wire antenna; L7 TBD = DNP (optional match)", 350.0, 302.0, 1.5, l);
+    b.text("ANT1: 17.3 cm (lambda/4) wire as internal helix (15T, ~4 mm OD); L7 TBD = DNP (optional match)", 350.0, 302.0, 1.5, l);
     b.text("Topology: L1/L2 input series, C16 shunt, C17/L4/L3/C19 + C20/L5/C21/L6/C22 match", 350.0, 308.0, 1.5, l);
     b.text("Values: L1/L2 16nH, L3/L4 27nH, L5 47nH, L6 51nH, C16 2.7pF, C17/C18 3.9pF,", 350.0, 314.0, 1.5, l);
     b.text("C19/C20/C22 220pF, C21 4.7pF", 350.0, 320.0, 1.5, l);
@@ -729,26 +797,487 @@ fn layout_433(b: &mut Builder) -> Result<(), String> {
 }
 
 // =====================================================================
+// CC1101 + CH552G USB-C transceiver — hand-organized 5-block A2 layout
+// =====================================================================
+
+pub fn try_cc1101(design: &Design, lib: &SymLib) -> Option<Scene> {
+    let is_cc1101 = design
+        .parts
+        .iter()
+        .any(|p| p.reference == "U1" && p.sym.lib_id == "Custom:CC1101");
+    if !is_cc1101 {
+        return None;
+    }
+    let mut sc = Scene::new("A2", 594.0, 420.0);
+    sc.title = "433.92 MHz USB-C Transceiver (CC1101 + CH552G)".to_string();
+    sc.date = today_utc();
+    sc.rev = "1.0".to_string();
+    sc.comment = "Hand-organized schematic: power / USB MCU / CC1101 core / RF match / decoupling".to_string();
+    sc.project = "433mhz-cc1101".to_string();
+    sc.root_uuid = "7a1d4330-0002-4a11-9433-000000000002".to_string();
+    let mut b = Builder::new(design, lib, sc);
+    match layout_cc1101(&mut b) {
+        Ok(()) => {
+            b.finish();
+            Some(b.scene)
+        }
+        Err(_) => None,
+    }
+}
+
+fn layout_cc1101(b: &mut Builder) -> Result<(), String> {
+    let l = "left";
+    let r = "right";
+    let c = "center";
+    let place = |b: &mut Builder, r_: &str, x: f64, y: f64| -> Result<(), String> {
+        let (rx, ry) = if matches!(r_, "D1") {
+            (x, y - 9.0)
+        } else if r_.starts_with("TP") || r_.starts_with("ANT") {
+            (x, y - 6.0)
+        } else {
+            (x + 2.6, y - 1.5)
+        };
+        let (vx, vy) = if matches!(r_, "D1") {
+            (x, y - 6.5)
+        } else if r_.starts_with("TP") || r_.starts_with("ANT") {
+            (x, y + 6.5)
+        } else {
+            (x + 2.6, y + 1.5)
+        };
+        b.place(r_, x, y, 0, (rx, ry, 0, l), (vx, vy, 0, l), false)
+    };
+
+    // ---- Block boxes & titles ----
+    b.box_(18.0, 18.0, 185.0, 132.0);
+    b.text("1. USB-C PLUG + 5V/3.3V LDO", 22.0, 23.0, 2.2, l);
+    b.box_(192.0, 18.0, 397.0, 132.0);
+    b.text("2. CH552G USB MCU + LED + TEST POINT", 196.0, 23.0, 2.2, l);
+    b.box_(192.0, 140.0, 397.0, 336.0);
+    b.text("3. CC1101 RF CORE + 26 MHz CRYSTAL / RBIAS", 196.0, 145.0, 2.2, l);
+    b.box_(405.0, 140.0, 582.0, 334.0);
+    b.text("4. 433.92 MHz RF MATCHING + ANTENNA", 409.0, 145.0, 2.2, l);
+    b.box_(18.0, 342.0, 338.0, 408.0);
+    b.text("5. 3V3 DECOUPLING + TEST POINTS + POWER FLAGS", 22.0, 347.0, 2.2, l);
+
+    // ================= BLOCK 1: POWER =================
+    b.place("J1", 58.0, 82.0, 0, (58.0, 47.0, 0, c), (58.0, 50.0, 0, c), false)?;
+    b.auto_pins("J1")?;
+    b.place("U3", 128.0, 60.0, 0, (128.0, 45.0, 0, c), (128.0, 48.0, 0, c), false)?;
+    b.auto_pins("U3")?;
+    place(b, "R1", 95.0, 45.0)?;
+    b.auto_pins("R1")?;
+    place(b, "C14", 110.0, 108.0)?;
+    b.auto_pins("C14")?;
+    place(b, "C15", 145.0, 108.0)?;
+    b.auto_pins("C15")?;
+    b.text("J1: Hanxia HX TYPE C-M 24P RA-QCHT (LCSC C55200594) USB-C male plug", 22.0, 113.0, 1.4, l);
+    b.text("R1=5.1k CC1 pulldown -> 5V request; U3=MCP1703A-3302E; C14/C15=1uF", 22.0, 118.0, 1.4, l);
+    b.text("VBUS/3V3/GND nets use power symbols; unused plug pins are no-connect", 22.0, 123.0, 1.4, l);
+
+    // ================= BLOCK 2: CH552G MCU =================
+    b.place("U2", 280.0, 68.0, 0, (280.0, 48.0, 0, c), (280.0, 51.0, 0, c), false)?;
+    b.auto_pins("U2")?;
+    for (r_, x, y) in [
+        ("R4", 210.0, 60.0),
+        ("R5", 210.0, 88.0),
+        ("R6", 230.0, 60.0),
+        ("R7", 230.0, 88.0),
+        ("R8", 250.0, 60.0),
+        ("R9", 250.0, 88.0),
+        ("C16", 215.0, 116.0),
+        ("C17", 245.0, 116.0),
+        ("C18", 275.0, 116.0),
+        ("R3", 330.0, 92.0),
+    ] {
+        place(b, r_, x, y)?;
+        b.auto_pins(r_)?;
+    }
+    b.place("D1", 338.0, 58.0, 0, (338.0, 47.0, 0, c), (338.0, 50.5, 0, c), false)?;
+    b.auto_pins("D1")?;
+    b.place("TP1", 370.0, 62.0, 0, (370.0, 54.0, 0, c), (370.0, 68.0, 0, c), false)?;
+    b.auto_pins("TP1")?;
+    b.text("U2: CH552G SOIC-16; R4/R6/R8=1k SPI series, R5/R7/R9=2k pulldowns", 196.0, 122.0, 1.4, l);
+    b.text("D1 status LED via R3=1k from VBUS; C16/C17/C18 decouple VBUS/CH552_V33", 196.0, 127.0, 1.4, l);
+
+    // ================= BLOCK 3: CC1101 CORE =================
+    b.place("U1", 290.0, 238.0, 0, (290.0, 203.0, 0, c), (290.0, 206.0, 0, c), false)?;
+    b.auto_pins("U1")?;
+    b.place("Y1", 352.0, 205.0, 0, (352.0, 189.0, 0, c), (352.0, 192.0, 0, c), false)?;
+    b.auto_pins("Y1")?;
+    place(b, "C8", 322.0, 274.0)?;
+    b.auto_pins("C8")?;
+    place(b, "C9", 375.0, 274.0)?;
+    b.auto_pins("C9")?;
+    place(b, "R2", 348.0, 282.0)?;
+    b.auto_pins("R2")?;
+    place(b, "C7", 232.0, 300.0)?;
+    b.auto_pins("C7")?;
+    b.text("U1: CC1101RGPR VQFN-20; SPI + GDO0/GDO2 to CH552G via net labels", 196.0, 318.0, 1.4, l);
+    b.text("Y1: 26 MHz 15pF crystal, C8/C9=27pF; R2=56k RBIAS; C7=100nF DCOUPL", 196.0, 323.0, 1.4, l);
+
+    // ================= BLOCK 4: RF MATCH =================
+    for (r_, x, y) in [
+        ("L1", 430.0, 176.0),
+        ("L2", 430.0, 207.0),
+        ("L3", 430.0, 238.0),
+        ("L4", 430.0, 269.0),
+        ("L5", 430.0, 300.0),
+        ("C1", 470.0, 176.0),
+        ("C2", 470.0, 207.0),
+        ("C3", 470.0, 238.0),
+        ("C4", 470.0, 269.0),
+        ("C5", 470.0, 300.0),
+        ("C6", 510.0, 176.0),
+    ] {
+        place(b, r_, x, y)?;
+        b.auto_pins(r_)?;
+    }
+    b.place("ANT1", 538.0, 225.0, 0, (538.0, 214.0, 0, c), (538.0, 234.0, 0, c), false)?;
+    b.auto_pins("ANT1")?;
+    b.text("TI SWRS061I Fig.10/Table21: L1/L2 27nH, L3 22nH, L4 27nH; L5 TBD DNP", 409.0, 321.0, 1.3, l);
+    b.text("C1/C2 3.9pF, C3/C6 220pF, C4 8.2pF, C5 5.6pF; ANT1 = internal helix", 409.0, 326.0, 1.3, l);
+
+    // ================= BLOCK 5: DECOUPLING + TP + FLAGS =================
+    for (r_, x, y) in [
+        ("C10", 55.0, 378.0),
+        ("C11", 85.0, 378.0),
+        ("C12", 115.0, 378.0),
+        ("C13", 145.0, 378.0),
+    ] {
+        place(b, r_, x, y)?;
+        b.auto_pins(r_)?;
+    }
+    b.place("TP2", 205.0, 380.0, 0, (205.0, 372.0, 0, c), (205.0, 386.0, 0, c), false)?;
+    b.auto_pins("TP2")?;
+    b.place("TP3", 240.0, 380.0, 0, (240.0, 372.0, 0, c), (240.0, 386.0, 0, c), false)?;
+    b.auto_pins("TP3")?;
+    for (idx, net) in ["VBUS", "GND", "3V3"].iter().enumerate() {
+        let x = 280.0 + idx as f64 * 20.0;
+        let y = 372.0;
+        b.flag(x, y, 0)?;
+        b.wire(x, y, x, y + 3.81);
+        b.lbl(net, x, y + 3.81, 270);
+    }
+    b.text("Place C10-C13 close to U1/U2 supply pins; TP2=3V3, TP3=GND", 22.0, 404.0, 1.3, l);
+    Ok(())
+}
+
+// =====================================================================
 // Generic label-based readable layout (all other designs)
 // =====================================================================
 
 fn power_lib_id(net: &str) -> Option<&'static str> {
     match net {
         "GND" => Some("power:GND"),
-        "3V3" | "+3V3" => Some("power:+3V3"),
+        "3V3" | "+3V3" | "3.3V" => Some("power:+3V3"),
         "VBUS" => Some("power:VBUS"),
         "5V" | "+5V" => Some("power:+5V"),
         "VCC" => Some("power:VCC"),
         "VDD" => Some("power:VDD"),
+        "VSS" => Some("power:VSS"),
+        "+12V" | "12V" => Some("power:+12V"),
         _ => None,
     }
 }
 
+/// Resolve a net name to a power symbol that actually exists in the symbol library.
+fn power_lib_for(net: &str, lib: &SymLib) -> Option<String> {
+    if let Some(p) = power_lib_id(net) {
+        if lib.get(p).is_ok() {
+            return Some(p.to_string());
+        }
+    }
+    let bare = net.trim_start_matches('+');
+    for cand in [format!("power:{}", net), format!("power:+{}", bare)] {
+        if lib.get(&cand).is_ok() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn power_vp(plib: &str, end: (f64, f64), rot: i32) -> (f64, f64) {
+    // Value offset in the symbol's own frame: ground symbols put it below the pin,
+    // supply arrows above it; rotate that offset together with the symbol.
+    let ly = if plib == "power:GND" { -4.445 } else { 4.445 };
+    xf(0.0, ly, rot, end.0, end.1)
+}
+
+#[derive(Clone)]
+enum PinAtt {
+    Nc {
+        cx: f64,
+        cy: f64,
+    },
+    Pwr {
+        cx: f64,
+        cy: f64,
+        ex: f64,
+        ey: f64,
+        lib_id: String,
+        rot: i32,
+        vx: f64,
+        vy: f64,
+        net: String,
+    },
+    Label {
+        cx: f64,
+        cy: f64,
+        ex: f64,
+        ey: f64,
+        rot: i32,
+        net: String,
+    },
+}
+
+/// One part together with the sheet-space footprint of its symbol, stubs,
+/// power symbols / net labels and its reference/value texts.
+#[derive(Clone)]
+struct Cell {
+    part: usize,
+    gx0: f64,
+    gy0: f64,
+    rp: (f64, f64),
+    vp: (f64, f64),
+    atts: Vec<PinAtt>,
+    w: f64,
+    h: f64,
+}
+
+fn inc(b: &mut (f64, f64, f64, f64), x0: f64, y0: f64, x1: f64, y1: f64) {
+    b.0 = b.0.min(x0);
+    b.1 = b.1.min(y0);
+    b.2 = b.2.max(x1);
+    b.3 = b.3.max(y1);
+}
+
+fn build_cell(design: &Design, lib: &SymLib, pi: usize) -> Cell {
+    let part = &design.parts[pi];
+    let (mnx, mxx, mny, mxy) = crate::layout::symbol_extent(&part.sym);
+    // sheet-space bbox relative to part origin: (min_x, min_y, max_x, max_y)
+    let mut bb = (mnx - 0.4, -mxy - 0.4, mxx + 0.4, -mny + 0.4);
+    let mut atts = Vec::new();
+    for pin in &part.sym.pins {
+        let conn = (pin.x, -pin.y);
+        let out_v = crate::layout::pin_outward(pin);
+        let end = (conn.0 + out_v.0 * 2.54, conn.1 + out_v.1 * 2.54);
+        inc(&mut bb, conn.0 - 0.5, conn.1 - 0.5, conn.0 + 0.5, conn.1 + 0.5);
+        match design.net_of_pin(&part.reference, &pin.num) {
+            None => {
+                inc(&mut bb, conn.0 - 1.0, conn.1 - 1.0, conn.0 + 1.0, conn.1 + 1.0);
+                atts.push(PinAtt::Nc { cx: conn.0, cy: conn.1 });
+            }
+            Some(net) => {
+                let netname = net.name.clone();
+                if let Some(plib) = power_lib_for(&netname, lib) {
+                    if let Ok(psym) = lib.get(&plib) {
+                        let prot = power_rot(&plib, out_v);
+                        let (p0, p1, p2, p3) = crate::layout::symbol_extent(&psym);
+                        for (lx, ly) in [(p0, p2), (p0, p3), (p1, p2), (p1, p3)] {
+                            let (x, y) = xf(lx, ly, prot, end.0, end.1);
+                            inc(&mut bb, x - 0.5, y - 0.5, x + 0.5, y + 0.5);
+                        }
+                        let (vx, vy) = power_vp(&plib, end, prot);
+                        let tw = netname.chars().count() as f64 * 0.95 + 0.6;
+                        inc(&mut bb, vx - tw / 2.0, vy - 1.1, vx + tw / 2.0, vy + 1.1);
+                        atts.push(PinAtt::Pwr {
+                            cx: conn.0,
+                            cy: conn.1,
+                            ex: end.0,
+                            ey: end.1,
+                            lib_id: plib,
+                            rot: prot,
+                            vx,
+                            vy,
+                            net: netname,
+                        });
+                        continue;
+                    }
+                }
+                let lrot = if out_v.0 < -0.5 {
+                    180
+                } else if out_v.0 > 0.5 {
+                    0
+                } else if out_v.1 > 0.5 {
+                    270
+                } else {
+                    90
+                };
+                let lw = netname.chars().count() as f64 * 0.95 + 0.6;
+                match lrot {
+                    180 => inc(&mut bb, end.0 - lw, end.1 - 1.5, end.0 + 0.4, end.1 + 1.5),
+                    0 => inc(&mut bb, end.0 - 0.4, end.1 - 1.5, end.0 + lw, end.1 + 1.5),
+                    90 => inc(&mut bb, end.0 - 1.5, end.1 - lw, end.0 + 1.5, end.1 + 0.4),
+                    _ => inc(&mut bb, end.0 - 1.5, end.1 - 0.4, end.0 + 1.5, end.1 + lw),
+                }
+                atts.push(PinAtt::Label {
+                    cx: conn.0,
+                    cy: conn.1,
+                    ex: end.0,
+                    ey: end.1,
+                    rot: lrot,
+                    net: netname,
+                });
+            }
+        }
+    }
+    // reference above, value below the pin/label bbox
+    let ref_w = part.reference.chars().count() as f64 * 0.95 + 0.6;
+    let val_w = part.value.chars().count() as f64 * 0.95 + 0.6;
+    let field_w = ref_w.max(val_w);
+    let rp = (bb.0, bb.1 - 1.5);
+    let vp = (bb.0, bb.3 + 1.5);
+    let raw = (bb.0, bb.1 - 2.4, bb.2.max(bb.0 + field_w), bb.3 + 2.4);
+    let g = 1.27;
+    let gx0 = (raw.0 / g).floor() * g;
+    let gy0 = (raw.1 / g).floor() * g;
+    let gx1 = (raw.2 / g).ceil() * g;
+    let gy1 = (raw.3 / g).ceil() * g;
+    Cell {
+        part: pi,
+        gx0,
+        gy0,
+        rp,
+        vp,
+        atts,
+        w: gx1 - gx0,
+        h: gy1 - gy0,
+    }
+}
+
+const CELL_GAP: f64 = 2.54;
+const BLOCK_PAD: f64 = 3.81;
+const BLOCK_TITLE_H: f64 = 6.35;
+const BLOCK_GAP: f64 = 5.08;
+const SHEET_MX: f64 = 15.24;
+const SHEET_MY: f64 = 20.32;
+const SHEET_BOTTOM: f64 = 60.96;
+
+enum BlockKind {
+    Parts(Vec<Cell>),
+    Flags(Vec<String>),
+}
+
+struct Block {
+    title: String,
+    kind: BlockKind,
+    pos: Vec<(f64, f64)>,
+    w: f64,
+    h: f64,
+}
+
+fn finish_block(title: String, kind: BlockKind, sizes: Vec<(f64, f64)>) -> Block {
+    let max_cell_w = sizes.iter().map(|s| s.0).fold(0.0f64, f64::max);
+    let area: f64 = sizes.iter().map(|s| s.0 * s.1).sum();
+    // aim for roughly 2:1 rows inside each block
+    let target = (area * 2.0).sqrt().max(max_cell_w).max(12.7);
+    let mut x = 0.0;
+    let mut y = 0.0;
+    let mut row_h = 0.0f64;
+    let mut cw = 0.0f64;
+    let mut pos = Vec::with_capacity(sizes.len());
+    for &(w, h) in &sizes {
+        if x > 0.0 && x + w > target + 1e-6 {
+            x = 0.0;
+            y += row_h + CELL_GAP;
+            row_h = 0.0;
+        }
+        pos.push((x, y));
+        x += w + CELL_GAP;
+        cw = cw.max(x - CELL_GAP);
+        row_h = row_h.max(h);
+    }
+    let ch = if sizes.is_empty() { 0.0 } else { y + row_h };
+    let title_w = title.chars().count() as f64 * 1.15 + 2.0 * BLOCK_PAD + 2.0;
+    let g = 1.27;
+    let w = (((cw + 2.0 * BLOCK_PAD).max(title_w)) / g).ceil() * g;
+    let h = ((BLOCK_TITLE_H + ch + BLOCK_PAD) / g).ceil() * g;
+    Block {
+        title,
+        kind,
+        pos,
+        w,
+        h,
+    }
+}
+
+/// Shelf-pack blocks into rows no wider than target_w. Returns positions stored from (0,0),
+/// overall width and height (relative to the packing origin).
+fn pack_blocks_w(blocks: &[Block], target_w: f64) -> (Vec<(f64, f64)>, f64, f64) {
+    let mut x = 0.0;
+    let mut y = 0.0;
+    let mut row_h = 0.0f64;
+    let mut max_w = 0.0f64;
+    let mut pos = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        if x > 0.0 && x + b.w > target_w + 1e-6 {
+            x = 0.0;
+            y += row_h + BLOCK_GAP;
+            row_h = 0.0;
+        }
+        pos.push((x, y));
+        x += b.w + BLOCK_GAP;
+        max_w = max_w.max(x - BLOCK_GAP);
+        row_h = row_h.max(b.h);
+    }
+    (pos, max_w, y + row_h)
+}
+
+fn pack_blocks(blocks: &[Block], pw: f64, ph: f64) -> Option<(Vec<(f64, f64)>, f64, f64)> {
+    let uw = pw - 2.0 * SHEET_MX;
+    let uh = ph - SHEET_MY - SHEET_BOTTOM;
+    if uw <= 0.0 || uh <= 0.0 {
+        return None;
+    }
+    let (rel, max_w, total_h) = pack_blocks_w(blocks, uw);
+    if max_w <= uw + 1e-6 && total_h <= uh + 1e-6 {
+        let pos = rel
+            .into_iter()
+            .map(|(x, y)| (SHEET_MX + x, SHEET_MY + y))
+            .collect();
+        Some((pos, max_w, total_h))
+    } else {
+        None
+    }
+}
+
+fn trunc_val(v: &str) -> String {
+    let s: String = v.chars().take(22).collect();
+    if v.chars().count() > 22 {
+        format!("{}...", s)
+    } else {
+        s
+    }
+}
+
 pub fn generic(design: &Design, lib: &SymLib) -> Result<Scene, String> {
-    // connectivity-based ordering (same greedy BFS as the classic layout)
     let n = design.parts.len();
+
+    // classify nets: supply rails become power symbols, everything else wires parts together
+    let mut is_power = vec![false; design.nets.len()];
+    let mut power_net_names: Vec<String> = Vec::new();
+    for (ni, net) in design.nets.iter().enumerate() {
+        if power_lib_for(&net.name, lib).is_some() {
+            is_power[ni] = true;
+            let has_power_out = net.pins.iter().any(|(r, p)| {
+                design
+                    .part(r)
+                    .and_then(|part| part.sym.pins.iter().find(|x| &x.num == p))
+                    .map(|pin| pin.ptype == "power_out")
+                    .unwrap_or(false)
+            });
+            if !has_power_out && !power_net_names.contains(&net.name) {
+                power_net_names.push(net.name.clone());
+            }
+        }
+    }
+
+    // signal connectivity between parts
     let mut adj = vec![vec![0usize; n]; n];
-    for net in &design.nets {
+    for (ni, net) in design.nets.iter().enumerate() {
+        if is_power[ni] {
+            continue;
+        }
         let mut idx: Vec<usize> = Vec::new();
         for (r, _) in &net.pins {
             if let Some(i) = design.parts.iter().position(|p| &p.reference == r) {
@@ -758,153 +1287,422 @@ pub fn generic(design: &Design, lib: &SymLib) -> Result<Scene, String> {
             }
         }
         for a in 0..idx.len() {
-            for bb in 0..idx.len() {
-                if a != bb {
-                    adj[idx[a]][idx[bb]] += 1;
+            for b in 0..idx.len() {
+                if a != b {
+                    adj[idx[a]][idx[b]] += 1;
                 }
             }
         }
     }
-    let mut order: Vec<usize> = Vec::new();
-    let mut used = vec![false; n];
-    if n > 0 {
-        let mut seed = 0usize;
-        for i in 1..n {
-            if adj[i].iter().sum::<usize>() > adj[seed].iter().sum::<usize>() {
-                seed = i;
-            }
+    let deg = |i: usize| adj[i].iter().sum::<usize>();
+
+    // ---- functional block grouping ------------------------------------
+    let pin_count = |i: usize| design.parts[i].sym.pins.len();
+    // IC-like parts (>= 5 pins) anchor functional blocks; if none, the best-connected part does
+    let mut hubs: Vec<usize> = (0..n).filter(|&i| pin_count(i) >= 5).collect();
+    if hubs.is_empty() {
+        if let Some(h) = (0..n)
+            .filter(|&i| deg(i) > 0)
+            .max_by_key(|&i| (deg(i), pin_count(i)))
+        {
+            hubs.push(h);
         }
-        order.push(seed);
-        used[seed] = true;
     }
-    while order.len() < n {
-        let mut best: Option<(usize, usize)> = None;
+    hubs.sort_by(|&a, &b| design.parts[a].reference.cmp(&design.parts[b].reference));
+    let mut owner: Vec<Option<usize>> = vec![None; n];
+    for &h in &hubs {
+        owner[h] = Some(h);
+    }
+    // assign non-hub parts: direct hub links first, then propagate along passive chains
+    for _ in 0..n {
+        let mut changed = false;
         for i in 0..n {
-            if used[i] {
+            if owner[i].is_some() {
                 continue;
             }
-            let w: usize = order.iter().map(|&j| adj[i][j]).sum();
-            if best.map(|(bw, _)| w > bw).unwrap_or(true) {
-                best = Some((w, i));
+            let mut scores: Vec<(usize, usize)> = Vec::new(); // (hub, score)
+            for &h in &hubs {
+                let w = adj[i][h];
+                if w > 0 {
+                    scores.push((h, w * 4));
+                }
+            }
+            for j in 0..n {
+                if owner[j].is_some() && owner[j] != Some(j) && adj[i][j] > 0 {
+                    if let Some(h) = owner[j] {
+                        if let Some(e) = scores.iter_mut().find(|e| e.0 == h) {
+                            e.1 += adj[i][j];
+                        } else {
+                            scores.push((h, adj[i][j]));
+                        }
+                    }
+                }
+            }
+            if !scores.is_empty() {
+                let mut best = scores[0];
+                for &(h, sc) in scores.iter().skip(1) {
+                    if sc > best.1
+                        || (sc == best.1
+                            && (pin_count(h) > pin_count(best.0)
+                                || (pin_count(h) == pin_count(best.0)
+                                    && design.parts[h].reference < design.parts[best.0].reference)))
+                    {
+                        best = (h, sc);
+                    }
+                }
+                owner[i] = Some(best.0);
+                changed = true;
             }
         }
-        match best {
-            Some((_, i)) => {
-                order.push(i);
-                used[i] = true;
-            }
-            None => break,
+        if !changed {
+            break;
         }
     }
 
-    // cell size from symbol extents
-    let mut max_w = 12.0f64;
-    let mut max_h = 12.0f64;
-    for p in &design.parts {
-        let (mnx, mxx, mny, mxy) = crate::layout::symbol_extent(&p.sym);
-        max_w = max_w.max(mxx - mnx);
-        max_h = max_h.max(mxy - mny);
+    let cells: Vec<Cell> = (0..n).map(|i| build_cell(design, lib, i)).collect();
+    let mut blocks: Vec<Block> = Vec::new();
+    const MAX_BLOCK: usize = 9;
+    let push_cells_block = |blocks: &mut Vec<Block>, title: String, idxs: &[usize]| {
+        let cs: Vec<Cell> = idxs.iter().map(|&i| cells[i].clone()).collect();
+        let sizes: Vec<(f64, f64)> = cs.iter().map(|c| (c.w, c.h)).collect();
+        blocks.push(finish_block(title, BlockKind::Parts(cs), sizes));
+    };
+
+    // hub groups, biggest first
+    let mut groups: Vec<(usize, Vec<usize>)> = hubs
+        .iter()
+        .map(|&h| {
+            let mut keyed: Vec<(usize, usize)> = (0..n)
+                .filter(|&i| i != h && owner[i] == Some(h))
+                .map(|c| {
+                    let score = adj[c][h] * 4
+                        + (0..n)
+                            .filter(|&j| j != h && j != c && owner[j] == Some(h))
+                            .map(|j| adj[c][j])
+                            .sum::<usize>();
+                    (c, score)
+                })
+                .collect();
+            keyed.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| design.parts[a.0].reference.cmp(&design.parts[b.0].reference))
+            });
+            let members: Vec<usize> = keyed.into_iter().map(|x| x.0).collect();
+            (h, members)
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.1.len()
+            .cmp(&a.1.len())
+            .then_with(|| design.parts[a.0].reference.cmp(&design.parts[b.0].reference))
+    });
+
+    for (h, members) in &groups {
+        let hp = &design.parts[*h];
+        if members.len() + 1 <= MAX_BLOCK {
+            let mut idxs = vec![*h];
+            idxs.extend(members.iter().cloned());
+            push_cells_block(
+                &mut blocks,
+                format!(
+                    "{} {} +{}",
+                    hp.reference,
+                    trunc_val(&hp.value),
+                    members.len()
+                ),
+                &idxs,
+            );
+            continue;
+        }
+        let mut rem = members.clone();
+        let mut first = true;
+        let mut grouped: Vec<usize> = Vec::new();
+        let mut cont_no = 0;
+        while !rem.is_empty() {
+            cont_no += 1;
+            let mut idxs = Vec::new();
+            if first {
+                idxs.push(*h);
+                first = false;
+            } else {
+                let mut seed_pos = 0;
+                let mut seed_score = 0usize;
+                for (pi, &c) in rem.iter().enumerate() {
+                    let sc = adj[c][*h] * 4
+                        + grouped.iter().map(|&p| adj[c][p]).sum::<usize>();
+                    if sc > seed_score
+                        || (sc == seed_score
+                            && design.parts[c].reference
+                                < design.parts[rem[seed_pos]].reference)
+                    {
+                        seed_score = sc;
+                        seed_pos = pi;
+                    }
+                }
+                idxs.push(rem.remove(seed_pos));
+            }
+            while idxs.len() < MAX_BLOCK && !rem.is_empty() {
+                let mut best_pos = 0;
+                let mut best_w = 0usize;
+                for (pi, &c) in rem.iter().enumerate() {
+                    let w: usize = idxs.iter().map(|&b| adj[c][b]).sum();
+                    if w > best_w
+                        || (w == best_w
+                            && design.parts[c].reference
+                                < design.parts[rem[best_pos]].reference)
+                    {
+                        best_w = w;
+                        best_pos = pi;
+                    }
+                }
+                idxs.push(rem.remove(best_pos));
+            }
+            let title = if cont_no == 1 {
+                format!(
+                    "{} {} +{}",
+                    hp.reference,
+                    trunc_val(&hp.value),
+                    idxs.len() - 1
+                )
+            } else {
+                format!("{} cont. {}", hp.reference, cont_no)
+            };
+            grouped.extend(idxs.iter().skip(if cont_no == 1 { 1 } else { 0 }).cloned());
+            push_cells_block(&mut blocks, title, &idxs);
+        }
     }
-    let cols = if n <= 4 { n.max(1) } else { 4 };
-    let cell_w = (max_w + 26.0).max(42.0);
-    let cell_h = (max_h + 24.0).max(40.0);
-    let rows = (n + cols - 1) / cols;
-    let margin = 25.4;
-    let top = 34.0;
-    let need_w = margin * 2.0 + cols as f64 * cell_w;
-    let need_h = top + rows as f64 * cell_h + 60.0;
-    let papers: [(&str, f64, f64); 5] = [
+
+    // unassigned parts: isolated passives form their own blocks, power-only parts go to support
+    let mut left_singles: Vec<usize> = Vec::new();
+    let mut left_other: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if owner[i].is_some() {
+            continue;
+        }
+        if deg(i) == 0 {
+            left_singles.push(i);
+        } else {
+            left_other.push(i);
+        }
+    }
+    let mut lseen = vec![false; n];
+    let mut leftover_blocks: Vec<Vec<usize>> = Vec::new();
+    for &i in &left_other {
+        if lseen[i] {
+            continue;
+        }
+        let mut stack = vec![i];
+        lseen[i] = true;
+        let mut comp = Vec::new();
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            for &v in &left_other {
+                if !lseen[v] && adj[u][v] > 0 {
+                    lseen[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        comp.sort_by(|&a, &b| design.parts[a].reference.cmp(&design.parts[b].reference));
+        leftover_blocks.push(comp);
+    }
+    leftover_blocks.sort_by(|a, b| b.len().cmp(&a.len()));
+    for comp in leftover_blocks {
+        if comp.len() <= MAX_BLOCK {
+            if comp.len() == 1 {
+                let p = &design.parts[comp[0]];
+                push_cells_block(
+                    &mut blocks,
+                    format!("{} {}", p.reference, trunc_val(&p.value)),
+                    &comp,
+                );
+            } else {
+                let refs: Vec<String> = comp
+                    .iter()
+                    .take(3)
+                    .map(|&i| design.parts[i].reference.clone())
+                    .collect();
+                push_cells_block(
+                    &mut blocks,
+                    format!("{} +{}", refs.join(" "), comp.len() - refs.len()),
+                    &comp,
+                );
+            }
+            continue;
+        }
+        let mut rem = comp;
+        while !rem.is_empty() {
+            let mut seed_pos = 0;
+            let mut seed_w = 0usize;
+            for (pi, &c) in rem.iter().enumerate() {
+                let w: usize = rem.iter().map(|&j| adj[c][j]).sum();
+                if w > seed_w {
+                    seed_w = w;
+                    seed_pos = pi;
+                }
+            }
+            let idxs = {
+                let mut v = vec![rem.remove(seed_pos)];
+                while v.len() < MAX_BLOCK && !rem.is_empty() {
+                    let mut best_pos = 0;
+                    let mut best_w = 0usize;
+                    for (pi, &c) in rem.iter().enumerate() {
+                        let w: usize = v.iter().map(|&b| adj[c][b]).sum();
+                        if w > best_w {
+                            best_w = w;
+                            best_pos = pi;
+                        }
+                    }
+                    v.push(rem.remove(best_pos));
+                }
+                v
+            };
+            let refs: Vec<String> = idxs
+                .iter()
+                .take(3)
+                .map(|&i| design.parts[i].reference.clone())
+                .collect();
+            push_cells_block(
+                &mut blocks,
+                format!("{} +{}", refs.join(" "), idxs.len().saturating_sub(refs.len())),
+                &idxs,
+            );
+        }
+    }
+    left_singles.sort_by(|&a, &b| design.parts[a].reference.cmp(&design.parts[b].reference));
+    for (si, chunk) in left_singles.chunks(MAX_BLOCK).enumerate() {
+        if chunk.is_empty() {
+            continue;
+        }
+        let title = if left_singles.len() > MAX_BLOCK {
+            format!("Power and support {}", si + 1)
+        } else {
+            "Power and support".to_string()
+        };
+        push_cells_block(&mut blocks, title, chunk);
+    }
+    if !power_net_names.is_empty() && lib.get("power:PWR_FLAG").is_ok() {
+        let mut sizes = Vec::new();
+        for net in &power_net_names {
+            let l = net.chars().count() as f64 * 0.95;
+            let w = (((l.max(10.16) + 3.81) / 1.27).ceil()) * 1.27;
+            // PWR_FLAG graphic + its value text sit above the pin, label extends below
+            let h = (((5.08 + 3.81 + l + 2.54) / 1.27).ceil()) * 1.27;
+            sizes.push((w, h));
+        }
+        blocks.push(finish_block(
+            "Power flags".to_string(),
+            BlockKind::Flags(power_net_names.clone()),
+            sizes,
+        ));
+    }
+
+    // pick the smallest landscape sheet that holds every block
+    let papers: [(&'static str, f64, f64); 5] = [
         ("A4", 297.0, 210.0),
         ("A3", 420.0, 297.0),
         ("A2", 594.0, 420.0),
         ("A1", 841.0, 594.0),
         ("A0", 1189.0, 841.0),
     ];
-    let mut chosen = papers[4];
-    for p in papers.iter() {
-        if need_w <= p.1 && need_h <= p.2 {
-            chosen = *p;
+    let mut chosen: Option<(&'static str, f64, f64, Vec<(f64, f64)>)> = None;
+    for (name, pw, ph) in papers {
+        if let Some((pos, _, _)) = pack_blocks(&blocks, pw, ph) {
+            chosen = Some((name, pw, ph, pos));
             break;
         }
     }
-    let (paper, pw, ph) = chosen;
-    let mut sc = Scene::new(paper, pw, ph);
+    let (paper_name, pw, ph, positions) = match chosen {
+        Some(c) => c,
+        None => {
+            let total_area: f64 = blocks.iter().map(|b| b.w * b.h).sum();
+            let max_bw = blocks.iter().map(|b| b.w).fold(0.0f64, f64::max);
+            let target_w = (total_area * 1.6).sqrt().max(max_bw).max(300.0);
+            let (rel, max_w, total_h) = pack_blocks_w(&blocks, target_w);
+            let pos = rel
+                .into_iter()
+                .map(|(x, y)| (SHEET_MX + x, SHEET_MY + y))
+                .collect();
+            let pw = (max_w + 2.0 * SHEET_MX).max(420.0).ceil();
+            let ph = (total_h + SHEET_MY + SHEET_BOTTOM).max(297.0).ceil();
+            ("User", pw, ph, pos)
+        }
+    };
+
+    let mut sc = Scene::new(paper_name, pw, ph);
     sc.comment = format!("{} parts, {} nets", design.parts.len(), design.nets.len());
     let mut b = Builder::new(design, lib, sc);
-
-    for (slot, &pi) in order.iter().enumerate() {
-        let part = &design.parts[pi];
-        let col = slot % cols;
-        let row = slot / cols;
-        let cx = margin + col as f64 * cell_w + cell_w / 2.0;
-        let cy = top + row as f64 * cell_h + cell_h / 2.0;
-        let (mnx, mxx, mny, mxy) = crate::layout::symbol_extent(&part.sym);
-        let sx = snap(cx - (mnx + mxx) / 2.0);
-        let sy = snap(cy - (mny + mxy) / 2.0);
-        let modx = sx + mnx;
-        let top_y = sy - mxy;
-        let bottom_y = sy - mny;
-        let pins = part.sym.pins.clone();
-        let vertical_pins = pins.iter().any(|pin| {
-            let (ox_, oy_) = crate::layout::pin_outward(pin);
-            oy_.abs() > ox_.abs()
-        });
-        let (rp, vp) = if vertical_pins {
-            // vertical passives/connectors: fields to the right so they clear pin labels
-            ((modx + (mxx - mnx) + 2.2, cy - 1.8, 0, "left"), (modx + (mxx - mnx) + 2.2, cy + 1.8, 0, "left"))
-        } else {
-            ((modx, top_y - 1.6, 0, "left"), (modx, bottom_y + 3.6, 0, "left"))
-        };
-        b.place(&part.reference, sx, sy, 0, rp, vp, false)?;
-        let _ = &part.sym.lib_id;
-        for pin in &pins {
-            let conn = crate::layout::pin_pos((sx, sy), pin);
-            let out = crate::layout::pin_outward(pin);
-            let end = crate::layout::stub_end(conn, out);
-            match design.net_of_pin(&part.reference, &pin.num) {
-                None => {
-                    b.scene.ncs.push((r4(conn.0), r4(conn.1)));
-                }
-                Some(net) => {
-                    b.wire(conn.0, conn.1, end.0, end.1);
-                    let mut powered = false;
-                    if let Some(plib) = power_lib_id(&net.name) {
-                        if b.lib.get(plib).is_ok() {
-                            let rot = power_rot(plib, out);
-                            let vp = match rot {
-                                0 => (end.0, end.1 + if plib == "power:GND" { 3.81 } else { -3.556 }, 0, "center"),
-                                180 => (end.0, end.1 + if plib == "power:GND" { -3.81 } else { 3.556 }, 0, "center"),
-                                _ => (end.0, end.1, 0, "center"),
-                            };
-                            b.add_power_inst(&net.name, plib, end.0, end.1, rot, vp)?;
-                            powered = true;
+    for (bi, blk) in blocks.iter().enumerate() {
+        let (bx, by) = positions[bi];
+        b.box_(bx, by, bx + blk.w, by + blk.h);
+        b.text(&blk.title, bx + BLOCK_PAD, by + 4.32, 2.0, "left");
+        match &blk.kind {
+            BlockKind::Parts(cs) => {
+                for (ci, cell) in cs.iter().enumerate() {
+                    let (cx, cy) = blk.pos[ci];
+                    let px = bx + BLOCK_PAD + cx - cell.gx0;
+                    let py = by + BLOCK_TITLE_H + cy - cell.gy0;
+                    let part = &design.parts[cell.part];
+                    b.place(
+                        &part.reference,
+                        px,
+                        py,
+                        0,
+                        (px + cell.rp.0, py + cell.rp.1, 0, "left"),
+                        (px + cell.vp.0, py + cell.vp.1, 0, "left"),
+                        false,
+                    )?;
+                    for att in &cell.atts {
+                        match att {
+                            PinAtt::Nc { cx, cy } => {
+                                b.scene.ncs.push((r4(px + cx), r4(py + cy)));
+                            }
+                            PinAtt::Pwr {
+                                cx,
+                                cy,
+                                ex,
+                                ey,
+                                lib_id,
+                                rot,
+                                vx,
+                                vy,
+                                net,
+                            } => {
+                                b.wire(px + cx, py + cy, px + ex, py + ey);
+                                b.add_power_inst(
+                                    net,
+                                    lib_id,
+                                    px + ex,
+                                    py + ey,
+                                    *rot,
+                                    (px + vx, py + vy, 0, "center"),
+                                )?;
+                            }
+                            PinAtt::Label {
+                                cx,
+                                cy,
+                                ex,
+                                ey,
+                                rot,
+                                net,
+                            } => {
+                                b.wire(px + cx, py + cy, px + ex, py + ey);
+                                b.lbl(net, px + ex, py + ey, *rot);
+                            }
                         }
                     }
-                    if !powered {
-                        // label at stub end: rot 0 extends right, 180 left, 90 vertical
-                        let lrot = if out.0 < -0.5 { 180 } else if out.0 > 0.5 { 0 } else if out.1 > 0.5 { 270 } else { 90 };
-                        b.lbl(&net.name, end.0, end.1, lrot);
-                    }
                 }
             }
-        }
-    }
-    // one PWR_FLAG per power net so ERC sees the rail as driven
-    let mut power_nets: Vec<String> = Vec::new();
-    for net in &design.nets {
-        if let Some(plib) = power_lib_id(&net.name) {
-            if b.lib.get(plib).is_ok() && !power_nets.contains(&net.name) {
-                power_nets.push(net.name.clone());
+            BlockKind::Flags(nets) => {
+                for (fi, net) in nets.iter().enumerate() {
+                    let (cx, cy) = blk.pos[fi];
+                    let x = bx + BLOCK_PAD + cx;
+                    let y = by + BLOCK_TITLE_H + 5.08 + cy;
+                    b.flag(x, y, 0)?;
+                    b.wire(x, y, x, y + 3.81);
+                    b.lbl(net, x, y + 3.81, 270);
+                }
             }
-        }
-    }
-    if b.lib.get("power:PWR_FLAG").is_ok() {
-        for (idx, net) in power_nets.iter().enumerate() {
-            let x = snap(margin + 6.0 + idx as f64 * 34.0);
-            let y = snap(14.0);
-            b.flag(x, y, 0)?;
-            b.wire(x, y, x, y + 3.81);
-            b.lbl(net, x, y + 3.81, 270);
         }
     }
     b.finish();
@@ -1189,13 +1987,13 @@ fn emit_svg(sc: &Scene, lib: &SymLib) -> Result<String, String> {
     }
     // labels
     for (net, x, y, rot) in &sc.labels {
-        let (anchor, tx, ty) = match rot.rem_euclid(360) {
-            180 => ("end", *x, *y),
-            90 => ("start", *x, *y),
-            270 => ("start", *x, *y),
-            _ => ("start", *x, *y),
+        let (anchor, r) = match rot.rem_euclid(360) {
+            180 => ("end", 0),
+            90 => ("start", 90),
+            270 => ("start", 270),
+            _ => ("start", 0),
         };
-        push_text(&mut out, tx, ty - if *rot == 0 || *rot == 180 { 0.0 } else { 0.0 }, net, 1.45, "#0000b8", anchor, *rot, false);
+        push_text(&mut out, *x, *y, net, 1.45, "#0000b8", anchor, r, false);
     }
     // free texts
     for (s, x, y, size, justify) in &sc.texts {
@@ -1330,9 +2128,14 @@ pub fn generate(st: &State, lib: &SymLib, outdir: &Path) -> Result<String, Vec<S
         return Err(rep.errors);
     }
     fs::create_dir_all(outdir).map_err(|e| vec![e.to_string()])?;
-    let scene = match try_433(&design, lib) {
-        Some(s) => s,
-        None => generic(&design, lib).map_err(|e| vec![e])?,
+    let force_generic = std::env::var("SCULTA_PCB_SCH_GENERIC").ok().as_deref() == Some("1");
+    let scene = if force_generic {
+        generic(&design, lib).map_err(|e| vec![e])?
+    } else {
+        match try_cc1101(&design, lib).or_else(|| try_433(&design, lib)) {
+            Some(s) => s,
+            None => generic(&design, lib).map_err(|e| vec![e])?,
+        }
     };
     let ksch = emit_kicad_sch(&scene, lib).map_err(|e| vec![e])?;
     fs::write(outdir.join("schematic.kicad_sch"), ksch).map_err(|e| vec![e.to_string()])?;

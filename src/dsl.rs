@@ -7,7 +7,7 @@ use crate::project::Event;
 ///   board <w>x<h>            (mm)
 ///   place <ref> <x> <y> [rot] (mm, degrees)
 ///   pad_edit <ref> <pad|*> [from <w> <h>] [size <w> <h>] [from_drill <d>] [drill <d>]
-///   pour  <net> [B.Cu|F.Cu|both]
+///   pour  <net> [B.Cu|F.Cu|In1.Cu..InN.Cu|both]
 ///   page  <name>: ref, ref, ...
 pub fn parse(src: &str) -> Result<Vec<Event>, Vec<String>> {
     let mut events = Vec::new();
@@ -74,9 +74,10 @@ pub fn parse(src: &str) -> Result<Vec<Event>, Vec<String>> {
                 let parsed = t.get(1).and_then(|s| s.split_once('x')).and_then(|(w, h)| {
                     Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))
                 });
+                let layers = t.get(2).and_then(|s| s.parse::<u32>().ok());
                 match parsed {
-                    Some((w, h)) if w > 0.0 && h > 0.0 => events.push(Event::Board { width: Some(w), height: Some(h) }),
-                    _ => errors.push(format!("line {}: expected `board <w>x<h>` (mm)", line_no)),
+                    Some((w, h)) if w > 0.0 && h > 0.0 => events.push(Event::Board { width: Some(w), height: Some(h), layers }),
+                    _ => errors.push(format!("line {}: expected `board <w>x<h> [layers]` (mm)", line_no)),
                 }
             }
             "place" => {
@@ -87,12 +88,14 @@ pub fn parse(src: &str) -> Result<Vec<Event>, Vec<String>> {
                 let x = t[2].parse::<f64>();
                 let y = t[3].parse::<f64>();
                 let rot = t.get(4).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let side = t.get(5).map(|s| s.to_string());
                 match (x, y) {
                     (Ok(x), Ok(y)) => events.push(Event::Place {
                         reference: t[1].to_string(),
                         x,
                         y,
                         rot,
+                        side,
                     }),
                     _ => errors.push(format!("line {}: place coordinates must be numbers", line_no)),
                 }
@@ -190,8 +193,8 @@ pub fn parse(src: &str) -> Result<Vec<Event>, Vec<String>> {
                 }
                 let layer = t.get(2).map(|s| s.to_string());
                 match &layer {
-                    Some(l) if !matches!(l.as_str(), "B.Cu" | "F.Cu" | "both") => {
-                        errors.push(format!("line {}: pour layer must be B.Cu, F.Cu or both", line_no))
+                    Some(l) if !matches!(l.as_str(), "B.Cu" | "F.Cu" | "both") && !l.ends_with(".Cu") => {
+                        errors.push(format!("line {}: pour layer must be F.Cu, B.Cu, InN.Cu or both", line_no))
                     }
                     _ => events.push(Event::Pour { net: t[1].to_string(), layer }),
                 }
